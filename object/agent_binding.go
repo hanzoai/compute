@@ -144,6 +144,16 @@ func resolveBoundMachine(owner string, name string) (*Machine, error) {
 	if owner == "" || name == "" {
 		return nil, nil
 	}
+	// BYO machines (`hanzo link`) live in this org's local registry, not in the
+	// configured DigitalOcean account. Read them first: the cloud fallback below
+	// only accepts a numeric droplet id and would refuse a BYO name.
+	local, err := getMachine(owner, name)
+	if err != nil {
+		return nil, err
+	}
+	if local != nil {
+		return local, nil
+	}
 	m, err := service.GetOrgMachine(owner, name)
 	if err != nil {
 		return nil, err
