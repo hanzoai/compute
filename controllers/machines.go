@@ -145,11 +145,17 @@ func (c *ApiController) GetMachine() {
 	// name; return an honest synthetic view so callers can address it. The
 	// gate above already proved the caller owns this org.
 	if _, err := strconv.Atoi(name); err != nil {
-		c.ResponseOk(&object.Machine{
-			Owner: org, Name: name, Id: name, Provider: "byo",
-			Source: sourceRegistry, State: "Running",
-		})
-		return
+		if binds, berr := object.GetAgentBindings(org); berr == nil {
+			for _, b := range binds {
+				if b.Name == name {
+					c.ResponseOk(&object.Machine{
+						Owner: org, Name: name, Id: name, Provider: "byo",
+						Source: sourceRegistry, State: "Running",
+					})
+					return
+				}
+			}
+		}
 	}
 	c.ResponseError("no machine " + name + " in " + org)
 }
