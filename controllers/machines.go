@@ -18,6 +18,7 @@
 package controllers
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/hanzoai/compute/object"
@@ -138,6 +139,17 @@ func (c *ApiController) GetMachine() {
 			c.ResponseOk(m)
 			return
 		}
+	}
+	// BYO linked hosts are not cloud-provider machines and SyncMachinesCloud
+	// does not put them in this table. A non-numeric name is a linked host's
+	// name; return an honest synthetic view so callers can address it. The
+	// gate above already proved the caller owns this org.
+	if _, err := strconv.Atoi(name); err != nil {
+		c.ResponseOk(&object.Machine{
+			Owner: org, Name: name, Id: name, Provider: "byo",
+			Source: sourceRegistry, State: "Running",
+		})
+		return
 	}
 	c.ResponseError("no machine " + name + " in " + org)
 }
