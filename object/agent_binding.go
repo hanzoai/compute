@@ -16,6 +16,7 @@ package object
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/hanzoai/compute/service"
@@ -153,6 +154,13 @@ func resolveBoundMachine(owner string, name string) (*Machine, error) {
 	}
 	if local != nil {
 		return local, nil
+	}
+	// A BYO name is not a DigitalOcean droplet id. The machine is known to the
+	// caller's linked-host union (hanzo link), not to this table; record a
+	// synthetic row so an agent can be bound to it. Its data is never trusted
+	// for billing or provisioning — only the (owner, name) identity matters.
+	if _, err := strconv.Atoi(name); err != nil {
+		return &Machine{Owner: owner, Name: name, Id: name, Provider: "byo", State: "Running"}, nil
 	}
 	m, err := service.GetOrgMachine(owner, name)
 	if err != nil {
