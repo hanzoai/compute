@@ -17,8 +17,8 @@ package object
 import (
 	"fmt"
 
-	"github.com/hanzoai/orm/relational/schemas"
 	"github.com/hanzoai/compute/util"
+	"github.com/hanzoai/orm/relational/schemas"
 )
 
 type Machine struct {
@@ -123,7 +123,18 @@ func getMachine(owner string, name string) (*Machine, error) {
 
 func GetMachine(id string) (*Machine, error) {
 	owner, name := util.GetOwnerAndNameFromId(id)
-	return getMachine(owner, name)
+	m, err := getMachine(owner, name)
+	if err != nil || m != nil {
+		return m, err
+	}
+	// A linked BYO host is not a cloud-provider row. If it has an agent binding
+	// it is addressable; return a synthetic view whose only trusted facts are
+	// the (owner, name) identity of the machine.
+	binding, berr := getAgentBinding(owner, name)
+	if berr == nil && binding != nil {
+		return &Machine{Owner: owner, Name: name, Id: name, Provider: "byo", State: "Running"}, nil
+	}
+	return nil, nil
 }
 
 func GetMaskedMachine(machine *Machine, errs ...error) (*Machine, error) {
