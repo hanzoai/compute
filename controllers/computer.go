@@ -57,9 +57,12 @@ import (
 const (
 	computerApprovalHeader = "X-Hanzo-Approve"
 	computerServicePrefix  = "hanzod."
-	computerServiceSuffix  = ".zt"
-	computerPath           = "/v1/computer"
-	computerMaxBody        = 64 << 20 // a screen is large; an unbounded read is not
+	// The ZT SDK dials a service by its fabric NAME, not by its intercepted
+	// DNS name. `hanzod.hanzo.zt` is what a tunneler resolves locally; the SDK
+	// wants `hanzod.hanzo`.
+	computerServiceSuffix = ""
+	computerPath          = "/v1/computer"
+	computerMaxBody       = 64 << 20 // a screen is large; an unbounded read is not
 )
 
 // ComputerIn is the wire input: the machine is addressed by (owner, name) in
