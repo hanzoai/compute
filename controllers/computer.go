@@ -212,6 +212,10 @@ func tunnelComputer(ctx context.Context, dialer service.ZTDialer, serviceName st
 	if err != nil {
 		return nil, zip.ErrInternal("machine computer request could not be built")
 	}
+	// The fabric connection ends at hanzod's loopback listener, which refuses
+	// any other Host. The URL keeps the service name for the dialer; the Host
+	// header names the listener the request actually reaches.
+	req.Host = "127.0.0.1:3690"
 	req.Header.Set("Content-Type", "application/json")
 	if approval != "" {
 		req.Header.Set(computerApprovalHeader, approval)
