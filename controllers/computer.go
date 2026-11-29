@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -214,8 +215,11 @@ func tunnelComputer(ctx context.Context, dialer service.ZTDialer, serviceName st
 	}
 	res, err := client.Do(req)
 	if err != nil {
+		// The caller gets the generic refusal; the operator gets the real ZT
+		// dial error in the service log so a policy or router fault is diagnosable.
+		log.Printf("computer dial failed for %s: %v", serviceName, err)
 		return nil, zip.Errorf(http.StatusServiceUnavailable,
-			"machine computer service unavailable: %s: %v", serviceName, err)
+			"machine computer service unavailable: %s", serviceName)
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, computerMaxBody))
