@@ -167,8 +167,8 @@ func TestComputerTunnelsVerbatim(t *testing.T) {
 	}
 
 	services, path, _, forwarded := fake.seen()
-	if len(services) != 1 || services[0] != "hanzod."+owner+".zt" {
-		t.Errorf("dialed %v, want [hanzod.%s.zt]", services, owner)
+	if len(services) != 1 || services[0] != "hanzod."+owner {
+		t.Errorf("dialed %v, want [hanzod.%s] (the ZT service name, not its .zt DNS name)", services, owner)
 	}
 	if path != computerPath {
 		t.Errorf("upstream path = %q, want %q", path, computerPath)
