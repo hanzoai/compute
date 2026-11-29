@@ -215,7 +215,7 @@ func tunnelComputer(ctx context.Context, dialer service.ZTDialer, serviceName st
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, zip.Errorf(http.StatusServiceUnavailable,
-			"machine computer service unavailable: %s", serviceName)
+			"machine computer service unavailable: %s: %v", serviceName, err)
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, computerMaxBody))
