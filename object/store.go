@@ -198,6 +198,15 @@ func Ready() error {
 	return e.Ping()
 }
 
+// CloseStore stops background replication loops and closes the active store.
+// Safe to call when the store was never initialised or already closed.
+func CloseStore() error {
+	if store == nil {
+		return nil
+	}
+	return store.Close()
+}
+
 // allEngines returns every engine a cross-org sweep (billing node-pool report,
 // stale-session GC) must union over. One engine under Postgres; one per org DB
 // under Base.

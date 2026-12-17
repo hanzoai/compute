@@ -69,6 +69,7 @@ func Route(app *zip.App) {
 	// path outside /v1/ falls to the SPA fallback and comes back 200, so the
 	// probe measured the file server rather than the service.
 	registerHealth(app)
+	registerProbes(app)
 	registerGone(app)
 
 	app.Use(zip.H(TransparentStatic))
@@ -95,6 +96,14 @@ func registerHealth(app *zip.App) {
 		zip.WithOperationID("health"),
 		zip.WithTags("Health"),
 	)
+}
+
+// registerProbes mounts operational Kubernetes liveness/readiness probes
+// (/readyz, /healthz) ahead of static and authz filters so k8s Service routing
+// strictly follows active single-writer lease ownership.
+func registerProbes(app *zip.App) {
+	app.Get("/readyz", readyz)
+	app.Get("/healthz", healthz)
 }
 
 // registerAgent declares a machine's AGENT — the record that it runs the

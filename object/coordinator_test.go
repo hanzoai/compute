@@ -27,7 +27,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ha"
+	"hanzo.ai/ha"
 )
 
 // stubMembership forces a fixed election result so a test can BE the owner or NOT be,

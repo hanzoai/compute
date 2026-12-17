@@ -15,6 +15,7 @@
 package routers
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -130,5 +131,23 @@ func TestControlPlaneNotShadowed(t *testing.T) {
 		if strings.Contains(string(b), "not found") || strings.Contains(string(b), "<html") {
 			t.Errorf("GET %s = %d %q — the static filter answered zip's own surface", p, res.StatusCode, b)
 		}
+	}
+}
+
+func TestReadyzFollowsReadinessGateUnauthenticated(t *testing.T) {
+	t.Cleanup(func() { RegisterReadinessCheck(nil) })
+
+	// Standby/demoted gate -> /readyz and /v1/health both return 503 without auth.
+	RegisterReadinessCheck(func() error { return errors.New("standby replica") })
+	if status, body := get(t, "/readyz"); status != http.StatusServiceUnavailable || !strings.Contains(body, "standby replica") {
+		t.Fatalf("GET /readyz (standby) = %d %q, want 503 with standby error", status, body)
+	}
+	if status, body := get(t, "/v1/health"); status != http.StatusServiceUnavailable || !strings.Contains(body, "not active writer") {
+		t.Fatalf("GET /v1/health (standby) = %d %q, want 503 not active writer", status, body)
+	}
+
+	// /healthz stays 200 OK unauthenticated.
+	if status, body := get(t, "/healthz"); status != http.StatusOK || !strings.Contains(body, "ok") {
+		t.Fatalf("GET /healthz = %d %q, want 200 ok", status, body)
 	}
 }

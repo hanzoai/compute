@@ -55,7 +55,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ha"
+	"hanzo.ai/ha"
 	"github.com/hanzoai/compute/logs"
 )
 
