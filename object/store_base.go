@@ -210,11 +210,15 @@ func (s *baseStore) AllEngines() ([]*relational.Engine, error) {
 	return engines, nil
 }
 
-// Close closes every open per-org engine, returning the first error. It does
-// NOT close coord: the Adapter owns the shared Postgres engine's lifecycle.
+// Close stops any background REPLICA_STORE push loops and closes every open
+// per-org engine, returning the first error.
 func (s *baseStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.repl != nil {
+		s.repl.close()
+	}
 
 	var firstErr error
 	for owner, e := range s.engines {

@@ -24,18 +24,23 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
+	"time"
 
-	"github.com/hanzoai/ha"
 	"github.com/spf13/cobra"
 	"github.com/zap-proto/zip"
+	"hanzo.ai/ha"
 
 	"github.com/hanzoai/compute/conf"
 	"github.com/hanzoai/compute/object"
 	"github.com/hanzoai/compute/pkg/compute"
+	"github.com/hanzoai/compute/quasarha"
+	"github.com/hanzoai/compute/routers"
 )
 
 // version is set at build time via -ldflags "-X main.version=vX.Y.Z".
@@ -95,17 +100,66 @@ func main() {
 // the socket ON is what makes `visor` a name a sibling service can dial; an
 // operator who genuinely wants an edge-only process passes --zap="".
 func serve(ctx context.Context, zapAddr, httpAddr string) error {
-	// The standalone Deployment runs replicas: 1 (universe
-	// charts/app/values/hanzo/visor.yaml), so this process is the only writer and
-	// correctly elects itself. Declared HERE and not in compute.Bootstrap on
-	// purpose: Bootstrap is shared verbatim with the embedded cloud mount, whose
-	// replica count is cloud's, not ours. Registering it there would hand a
-	// multi-replica cloud the claim "I am alone" and double-debit every hour.
-	//
-	// This is the one topology assertion in the binary, and it is only true while
-	// that values file says 1. Raising replicas REQUIRES replacing this with a
-	// real membership source first — see object/coordinator.go.
-	object.RegisterMembership(ha.Static(object.SelfID()))
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	defer serveCancel()
+
+	var demotedErr atomic.Pointer[error]
+
+	haCfg := quasarha.ConfigFromEnv()
+	if haCfg.Enabled() {
+		coord, err := quasarha.NewCoordinator(haCfg)
+		if err != nil {
+			return fmt.Errorf("serve: init quasar ha: %w", err)
+		}
+		defer coord.Close()
+
+		// Gate readiness and billing ownership on the active fenced writer lease.
+		routers.RegisterReadinessCheck(coord.Ready)
+		object.RegisterMembership(coord.Membership())
+
+		// Serve /readyz (503) and /healthz (200) while blocked in standby so k8s
+		// keeps this pod alive and routes ZERO Service traffic to it before the
+		// single-writer lease is acquired and SQLite is opened.
+		standbySrv, err := quasarha.StartStandbyProbeServer(httpAddr, coord)
+		if err != nil {
+			return fmt.Errorf("serve: start standby probe server: %w", err)
+		}
+
+		log.Printf("visor ha: standby node=%q waiting for single-writer lease %q", coord.NodeID(), coord.Key())
+		acquired, err := coord.Acquire(serveCtx)
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = standbySrv.Shutdown(shutdownCtx)
+		shutdownCancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("serve: acquire writer lease: %w", err)
+		}
+		log.Printf("visor ha: acquired writer lease key=%q node=%q epoch=%d", acquired.Key, acquired.Node, acquired.Epoch)
+
+		renewDone := coord.StartRenewal(serveCtx, func(reason error) {
+			log.Printf("visor ha: writer lease lost (fail-closed shutdown): %v", reason)
+			demotedErr.Store(&reason)
+			// Stop REPLICA_STORE push loops and close SQLite immediately to prevent
+			// any late writes against s3://visor-db after demotion.
+			_ = object.CloseStore()
+			serveCancel()
+		})
+		defer func() {
+			serveCancel()
+			<-renewDone
+		}()
+
+		if !coord.IsLeader() {
+			return fmt.Errorf("serve: lost writer lease before store open")
+		}
+	} else {
+		// Standalone single-replica mode (HANZO_HA_ENDPOINTS unset): preserve
+		// existing single-writer startup unchanged. Declared here rather than in
+		// compute.Bootstrap so embedded multi-replica cloud mounts stay safe.
+		object.RegisterMembership(ha.Static(object.SelfID()))
+	}
 
 	// Which cloud accounts this deployment may spend on: the active cloud
 	// Providers owned by platformOwner. Unset registers nothing and service
@@ -121,10 +175,12 @@ func serve(ctx context.Context, zapAddr, httpAddr string) error {
 
 	app := compute.Bootstrap()
 
-	// Translate ctx cancellation (SIGINT/SIGTERM) into a graceful shutdown.
+	// Translate ctx cancellation (SIGINT/SIGTERM or HA demotion) into a
+	// fail-closed graceful shutdown.
 	go func() {
-		<-ctx.Done()
+		<-serveCtx.Done()
 		_ = app.Shutdown()
+		_ = object.CloseStore()
 	}()
 
 	addrs := make([]string, 0, 2)
@@ -134,7 +190,13 @@ func serve(ctx context.Context, zapAddr, httpAddr string) error {
 	addrs = append(addrs, httpAddr)
 
 	if err := app.Listen(addrs...); err != nil {
+		if derr := demotedErr.Load(); derr != nil {
+			return fmt.Errorf("serve: demoted fail-closed: %w", *derr)
+		}
 		return fmt.Errorf("serve: %w", err)
+	}
+	if derr := demotedErr.Load(); derr != nil {
+		return fmt.Errorf("serve: demoted fail-closed: %w", *derr)
 	}
 	return nil
 }

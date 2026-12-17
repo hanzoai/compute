@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ha"
+	"hanzo.ai/ha"
 )
 
 // installBaseStore installs a Base-backend engineProvider backed by a temp

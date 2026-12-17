@@ -29,7 +29,7 @@ import (
 	"time"
 
 	"github.com/hanzoai/compute/object"
-	"github.com/hanzoai/ha"
+	"hanzo.ai/ha"
 )
 
 // TestMain gives this package a real store rooted in a temp dir, so ClaimMeterHour
