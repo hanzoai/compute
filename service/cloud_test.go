@@ -28,7 +28,7 @@ import (
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 )
 
-type fakeResell struct {
+type fakeCloud struct {
 	provider string
 	regions  []RegionInfo
 	sizes    []SizeInfo
@@ -38,21 +38,21 @@ type fakeResell struct {
 	deleted  []string
 }
 
-func (f *fakeResell) Provider() string              { return f.provider }
-func (f *fakeResell) Reachable(context.Context) error { return f.err }
-func (f *fakeResell) ListRegions(context.Context) ([]RegionInfo, error) {
+func (f *fakeCloud) Provider() string                { return f.provider }
+func (f *fakeCloud) Reachable(context.Context) error { return f.err }
+func (f *fakeCloud) ListRegions(context.Context) ([]RegionInfo, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
 	return f.regions, nil
 }
-func (f *fakeResell) ListSizes(context.Context) ([]SizeInfo, error) {
+func (f *fakeCloud) ListSizes(context.Context) ([]SizeInfo, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
 	return f.sizes, nil
 }
-func (f *fakeResell) ListOrgMachines(_ context.Context, org, _ string) ([]*Machine, error) {
+func (f *fakeCloud) ListOrgMachines(_ context.Context, org, _ string) ([]*Machine, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -64,10 +64,10 @@ func (f *fakeResell) ListOrgMachines(_ context.Context, org, _ string) ([]*Machi
 	}
 	return out, nil
 }
-func (f *fakeResell) ListMeteredMachines(context.Context) ([]*Machine, error) {
+func (f *fakeCloud) ListMeteredMachines(context.Context) ([]*Machine, error) {
 	return f.machines, f.err
 }
-func (f *fakeResell) GetOrgMachine(_ context.Context, org, id string) (*Machine, error) {
+func (f *fakeCloud) GetOrgMachine(_ context.Context, org, id string) (*Machine, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -78,14 +78,14 @@ func (f *fakeResell) GetOrgMachine(_ context.Context, org, id string) (*Machine,
 	}
 	return nil, nil
 }
-func (f *fakeResell) LaunchOrgMachine(_ context.Context, org, project string, spec *CreateMachineSpec) (*Machine, error) {
+func (f *fakeCloud) LaunchOrgMachine(_ context.Context, org, project string, spec *CreateMachineSpec) (*Machine, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
 	f.launched = spec
-	return &Machine{Id: "new-" + f.provider, Provider: f.provider, Size: spec.InstanceType, Tag: formatCanonicalTags(sanitizeResellTags(org, project, spec))}, nil
+	return &Machine{Id: "new-" + f.provider, Provider: f.provider, Size: spec.InstanceType, Tag: formatCanonicalTags(sanitizeTags(org, project, spec))}, nil
 }
-func (f *fakeResell) DeleteOrgMachine(_ context.Context, _ string, id string) error {
+func (f *fakeCloud) DeleteOrgMachine(_ context.Context, _ string, id string) error {
 	if f.err != nil {
 		return f.err
 	}
@@ -93,7 +93,7 @@ func (f *fakeResell) DeleteOrgMachine(_ context.Context, _ string, id string) er
 	return nil
 }
 
-func TestAllFourCloudsExposeResellCapability(t *testing.T) {
+func TestAllFourCloudsExposeCloudCapability(t *testing.T) {
 	t.Cleanup(func() { RegisterCarrier(nil); RegisterCredentials(nil) })
 	RegisterCarrier(nil)
 
@@ -107,43 +107,43 @@ func TestAllFourCloudsExposeResellCapability(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewMachineClient(%s): %v", cred.Provider, err)
 		}
-		rb, ok := resellFor(mc)
+		rb, ok := cloudFor(mc)
 		if !ok {
-			t.Fatalf("%s does not implement ResellCapable", cred.Provider)
+			t.Fatalf("%s does not implement CloudCapable", cred.Provider)
 		}
 		if rb.Provider() != cred.Provider {
 			t.Fatalf("Provider() = %q, want %q", rb.Provider(), cred.Provider)
 		}
 	}
 
-	// MachineGcpClient also satisfies ResellCapable directly (OAuth token source
+	// MachineGcpClient also satisfies CloudCapable directly (OAuth token source
 	// requires real SA JSON when constructed via NewMachineClient).
 	gcp := MachineGcpClient{httpClient: directHTTP(), projectID: "proj", zone: "us-central1-a"}
-	if rb, ok := resellFor(gcp); !ok || rb.Provider() != providerGCP {
-		t.Fatalf("Google Cloud does not implement ResellCapable: ok=%v", ok)
+	if rb, ok := cloudFor(gcp); !ok || rb.Provider() != providerGCP {
+		t.Fatalf("Google Cloud does not implement CloudCapable: ok=%v", ok)
 	}
 }
 
 func TestGatherCatalogAcross_MultiCloudAndPartialFailure(t *testing.T) {
-	awsB := &fakeResell{
+	awsB := &fakeCloud{
 		provider: providerAWS,
 		regions:  []RegionInfo{{Slug: "us-east-1", Name: "US East", Available: true}},
 		sizes:    []SizeInfo{{Slug: "p5.48xlarge", PriceHourly: HanzoPrice(55.04, true), Currency: "USD", GPU: &GPUSpec{Count: 8, Model: "H100", Vram: 640, VramUnit: "GiB"}}},
 	}
-	gcpB := &fakeResell{
+	gcpB := &fakeCloud{
 		provider: providerGCP,
 		regions:  []RegionInfo{{Slug: "us-central1", Name: "Iowa", Available: true}},
 		sizes:    []SizeInfo{{Slug: "a3-highgpu-8g", PriceHourly: HanzoPrice(88.49, true), Currency: "USD", GPU: &GPUSpec{Count: 8, Model: "H100", Vram: 640, VramUnit: "GiB"}}},
 	}
-	deadB := &fakeResell{
+	deadB := &fakeCloud{
 		provider: providerDigitalOcean,
 		err:      errors.New("401 unauthorized"),
 	}
 
-	regions, sizes, regOwner, sizeOwner, err := gatherCatalogAcross(context.Background(), []resellAccount{
-		{ResellBackend: awsB, account: "aws-us"},
-		{ResellBackend: gcpB, account: "gcp-us"},
-		{ResellBackend: deadB, account: "do-down"},
+	regions, sizes, regOwner, sizeOwner, err := gatherCatalogAcross(context.Background(), []cloudAccount{
+		{Cloud: awsB, account: "aws-us"},
+		{Cloud: gcpB, account: "gcp-us"},
+		{Cloud: deadB, account: "do-down"},
 	})
 	if err != nil {
 		t.Fatalf("partial outage must still return healthy clouds, got error: %v", err)
@@ -161,17 +161,17 @@ func TestGatherCatalogAcross_MultiCloudAndPartialFailure(t *testing.T) {
 	}
 
 	// All clouds failing MUST error (never silent empty list).
-	if _, _, _, _, err := gatherCatalogAcross(context.Background(), []resellAccount{{ResellBackend: deadB, account: "do-down"}}); err == nil {
+	if _, _, _, _, err := gatherCatalogAcross(context.Background(), []cloudAccount{{Cloud: deadB, account: "do-down"}}); err == nil {
 		t.Fatal("all providers failing must return an error")
 	}
 }
 
-func TestBackendRoutingAndSlugInference(t *testing.T) {
-	backends := []resellAccount{
-		{ResellBackend: &fakeResell{provider: providerDigitalOcean}, account: "do-1"},
-		{ResellBackend: &fakeResell{provider: providerAWS}, account: "aws-1"},
-		{ResellBackend: &fakeResell{provider: providerGCP}, account: "gcp-1"},
-		{ResellBackend: &fakeResell{provider: providerHetzner}, account: "hz-1"},
+func TestCloudRoutingAndSlugInference(t *testing.T) {
+	backends := []cloudAccount{
+		{Cloud: &fakeCloud{provider: providerDigitalOcean}, account: "do-1"},
+		{Cloud: &fakeCloud{provider: providerAWS}, account: "aws-1"},
+		{Cloud: &fakeCloud{provider: providerGCP}, account: "gcp-1"},
+		{Cloud: &fakeCloud{provider: providerHetzner}, account: "hz-1"},
 	}
 	for slug, want := range map[string]string{
 		"p5.48xlarge":     providerAWS,
@@ -184,24 +184,24 @@ func TestBackendRoutingAndSlugInference(t *testing.T) {
 		"s-2vcpu-4gb":     providerDigitalOcean,
 		"gpu-h100x1-80gb": providerDigitalOcean,
 	} {
-		got := findBackendForLaunch(backends, slug, "")
+		got := findCloudForLaunch(backends, slug, "")
 		if got == nil || got.Provider() != want {
-			t.Fatalf("findBackendForLaunch(%q) = %v, want %q", slug, got, want)
+			t.Fatalf("findCloudForLaunch(%q) = %v, want %q", slug, got, want)
 		}
 	}
 
-	if got := orderBackendsForID(backends, "i-0123456789abcdef0")[0].Provider(); got != providerAWS {
+	if got := orderCloudsForID(backends, "i-0123456789abcdef0")[0].Provider(); got != providerAWS {
 		t.Fatalf("AWS id routed first to %q, want AWS", got)
 	}
-	if got := orderBackendsForID(backends, "12345678")[0].Provider(); got != providerDigitalOcean {
+	if got := orderCloudsForID(backends, "12345678")[0].Provider(); got != providerDigitalOcean {
 		t.Fatalf("numeric id routed first to %q, want DigitalOcean", got)
 	}
-	if got := orderBackendsForID(backends, "my-gce-vm")[0].Provider(); got != providerGCP {
+	if got := orderCloudsForID(backends, "my-gce-vm")[0].Provider(); got != providerGCP {
 		t.Fatalf("name id routed first to %q, want Google Cloud", got)
 	}
 }
 
-func TestSanitizeResellTags_BlocksAttributionSmuggling(t *testing.T) {
+func TestSanitizeTags_BlocksAttributionSmuggling(t *testing.T) {
 	spec := &CreateMachineSpec{
 		DisplayName: "box,hanzo-org:victim",
 		OS:          "ubuntu:hanzo-org:victim",
@@ -213,7 +213,7 @@ func TestSanitizeResellTags_BlocksAttributionSmuggling(t *testing.T) {
 			kindTagKey: KindBot,
 		},
 	}
-	tags := sanitizeResellTags("acme", "train", spec)
+	tags := sanitizeTags("acme", "train", spec)
 	canonical := formatCanonicalTags(tags)
 	if got := orgFromTag(canonical); got != "acme" {
 		t.Fatalf("orgFromTag = %q, want acme (canonical=%q)", got, canonical)
@@ -232,7 +232,7 @@ func TestSanitizeResellTags_BlocksAttributionSmuggling(t *testing.T) {
 	}
 }
 
-func TestAWSResellBackend_EndToEndMockEC2(t *testing.T) {
+func TestAWSCloud_EndToEndMockEC2(t *testing.T) {
 	var mu sync.Mutex
 	var sawActions []string
 	var terminatedID string
@@ -327,7 +327,7 @@ func TestAWSResellBackend_EndToEndMockEC2(t *testing.T) {
 		accessKeySecret: "SECRET",
 		httpClient:      srv.Client(),
 		endpointURL:     srv.URL,
-	}.Resell()
+	}.Cloud()
 
 	ctx := context.Background()
 	if err := backend.Reachable(ctx); err != nil {
@@ -393,7 +393,7 @@ func TestAWSResellBackend_EndToEndMockEC2(t *testing.T) {
 	}
 }
 
-func TestGCPResellBackend_EndToEndMockGCE(t *testing.T) {
+func TestGCPCloud_EndToEndMockGCE(t *testing.T) {
 	var createdBody map[string]any
 	var deletedPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -449,7 +449,7 @@ func TestGCPResellBackend_EndToEndMockGCE(t *testing.T) {
 		projectID:  "hanzo-prod",
 		zone:       "us-central1-a",
 		baseURL:    srv.URL,
-	}.Resell()
+	}.Cloud()
 
 	ctx := context.Background()
 	if err := backend.Reachable(ctx); err != nil {
@@ -496,7 +496,7 @@ func TestGCPResellBackend_EndToEndMockGCE(t *testing.T) {
 	}
 }
 
-func TestHetznerResellBackend_EndToEndMockHCloud(t *testing.T) {
+func TestHetznerCloud_EndToEndMockHCloud(t *testing.T) {
 	var deleted bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -554,7 +554,7 @@ func TestHetznerResellBackend_EndToEndMockHCloud(t *testing.T) {
 	defer srv.Close()
 
 	hc := hcloud.NewClient(hcloud.WithEndpoint(srv.URL), hcloud.WithHTTPClient(srv.Client()), hcloud.WithToken("test"))
-	backend := MachineHetznerClient{Client: hc, region: "ash"}.Resell()
+	backend := MachineHetznerClient{Client: hc, region: "ash"}.Cloud()
 
 	ctx := context.Background()
 	if err := backend.Reachable(ctx); err != nil {
@@ -585,12 +585,12 @@ func TestHetznerResellBackend_EndToEndMockHCloud(t *testing.T) {
 }
 
 func TestGatherCatalogAcross_MultiAccountRegionUnion(t *testing.T) {
-	awsUS := &fakeResell{
+	awsUS := &fakeCloud{
 		provider: providerAWS,
 		regions:  []RegionInfo{{Slug: "us-east-1", Name: "US East", Available: true, Sizes: []string{"p5.48xlarge"}}},
 		sizes:    []SizeInfo{{Slug: "p5.48xlarge", Available: true, Regions: []string{"us-east-1"}, PriceHourly: HanzoPrice(55.04, true), Currency: "USD"}},
 	}
-	awsEU := &fakeResell{
+	awsEU := &fakeCloud{
 		provider: providerAWS,
 		regions: []RegionInfo{
 			{Slug: "us-east-1", Name: "US East", Available: true, Sizes: []string{"g6e.xlarge"}},
@@ -602,9 +602,9 @@ func TestGatherCatalogAcross_MultiAccountRegionUnion(t *testing.T) {
 		},
 	}
 
-	regions, sizes, _, _, err := gatherCatalogAcross(context.Background(), []resellAccount{
-		{ResellBackend: awsUS, account: "aws-us", region: "us-east-1"},
-		{ResellBackend: awsEU, account: "aws-eu", region: "eu-central-1"},
+	regions, sizes, _, _, err := gatherCatalogAcross(context.Background(), []cloudAccount{
+		{Cloud: awsUS, account: "aws-us", region: "us-east-1"},
+		{Cloud: awsEU, account: "aws-eu", region: "eu-central-1"},
 	})
 	if err != nil {
 		t.Fatalf("gatherCatalogAcross: %v", err)
@@ -628,20 +628,20 @@ func TestGatherCatalogAcross_MultiAccountRegionUnion(t *testing.T) {
 	}
 }
 
-func TestCandidateBackendsForLaunch_RegionAffinityAndCrossAccountFailover(t *testing.T) {
-	awsUS := &fakeResell{provider: providerAWS}
-	awsEU := &fakeResell{provider: providerAWS}
-	awsBackup := &fakeResell{provider: providerAWS}
-	gcpUS := &fakeResell{provider: providerGCP}
+func TestCandidateCloudsForLaunch_RegionAffinityAndCrossAccountFailover(t *testing.T) {
+	awsUS := &fakeCloud{provider: providerAWS}
+	awsEU := &fakeCloud{provider: providerAWS}
+	awsBackup := &fakeCloud{provider: providerAWS}
+	gcpUS := &fakeCloud{provider: providerGCP}
 
-	accounts := []resellAccount{
-		{ResellBackend: awsUS, account: "aws-us", region: "us-east-1"},
-		{ResellBackend: awsEU, account: "aws-eu", region: "eu-central-1"},
-		{ResellBackend: awsBackup, account: "aws-backup", region: "us-west-2"},
-		{ResellBackend: gcpUS, account: "gcp-us", region: "us-central1"},
+	accounts := []cloudAccount{
+		{Cloud: awsUS, account: "aws-us", region: "us-east-1"},
+		{Cloud: awsEU, account: "aws-eu", region: "eu-central-1"},
+		{Cloud: awsBackup, account: "aws-backup", region: "us-west-2"},
+		{Cloud: gcpUS, account: "gcp-us", region: "us-central1"},
 	}
 
-	cands := candidateBackendsForLaunch(accounts, "p5.48xlarge", "eu-central-1")
+	cands := candidateCloudsForLaunch(accounts, "p5.48xlarge", "eu-central-1")
 	if len(cands) != 3 {
 		t.Fatalf("want all 3 AWS accounts as candidates for failover, got %d", len(cands))
 	}
@@ -680,7 +680,7 @@ func TestCloudProviders_MultiAccountCarriedPlatformProviders(t *testing.T) {
 	}
 }
 
-func TestAWSResellBackend_MultiRegionListGetDeleteAndPartialOutage(t *testing.T) {
+func TestAWSCloud_MultiRegionListGetDeleteAndPartialOutage(t *testing.T) {
 	var mu sync.Mutex
 	var terminatedRegion string
 	var terminatedID string
@@ -774,7 +774,7 @@ func TestAWSResellBackend_MultiRegionListGetDeleteAndPartialOutage(t *testing.T)
 		accessKeySecret: "SECRET",
 		httpClient:      srv.Client(),
 		endpointURL:     srv.URL,
-	}.Resell()
+	}.Cloud()
 
 	ctx := context.Background()
 	list, err := backend.ListOrgMachines(ctx, "acme", "")
@@ -835,7 +835,7 @@ func TestLaunchOrgMachine_MultiAccountAutomaticFailover(t *testing.T) {
 	defer backupSrv.Close()
 
 	// Rewrite requests per carried account to prove real LaunchOrgMachine and
-	// ResellProviderStatus end-to-end across 2 DigitalOcean accounts.
+	// CloudStatus end-to-end across 2 DigitalOcean accounts.
 	RegisterCarrier(func(c Credential) (*http.Client, error) {
 		target := backupSrv.URL
 		if c.Name == "primary" {
@@ -851,10 +851,10 @@ func TestLaunchOrgMachine_MultiAccountAutomaticFailover(t *testing.T) {
 		}, nil
 	})
 
-	// ResellProviderStatus reports primary degraded AND backup healthy.
-	statuses := ResellProviderStatus(context.Background())
+	// CloudStatus reports primary degraded AND backup healthy.
+	statuses := CloudStatus(context.Background())
 	if len(statuses) != 2 {
-		t.Fatalf("want 2 ResellProviderStatus entries, got %d: %+v", len(statuses), statuses)
+		t.Fatalf("want 2 CloudStatus entries, got %d: %+v", len(statuses), statuses)
 	}
 	if statuses[0].Account != "primary" || statuses[0].OK {
 		t.Fatalf("expected primary degraded, got %+v", statuses[0])

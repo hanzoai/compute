@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 
 	"golang.org/x/oauth2"
@@ -419,4 +420,327 @@ func (client MachineGcpClient) createMachineCtx(ctx context.Context, spec *Creat
 func (client MachineGcpClient) DeleteMachine(ctx context.Context, zone, name string) error {
 	endpoint := fmt.Sprintf("%s/%s", client.instancesURLForZone(zone), url.PathEscape(name))
 	return client.do(ctx, http.MethodDelete, endpoint, nil)
+}
+
+// Resell exposes Google Cloud's cloud compute backend over the same OAuth2
+// HTTP client MachineGcpClient already holds.
+func (c MachineGcpClient) Cloud() Cloud {
+	return &gcpCloud{client: c}
+}
+
+type gcpCloud struct {
+	client MachineGcpClient
+}
+
+func (b *gcpCloud) Provider() string { return providerGCP }
+
+type gcpSKU struct {
+	slug       string
+	vcpus      int
+	memoryMB   int
+	diskGB     int
+	hourlyList float64 // GCP on-demand list price (USD/hr); never surfaced directly
+	gpu        *GPUSpec
+	gpuRegions []string
+}
+
+var gcpCatalog = []gcpSKU{
+	// General-purpose & compute-optimized CPU
+	{slug: "e2-standard-2", vcpus: 2, memoryMB: 8192, diskGB: 50, hourlyList: 0.067011},
+	{slug: "e2-standard-4", vcpus: 4, memoryMB: 16384, diskGB: 80, hourlyList: 0.134022},
+	{slug: "e2-standard-8", vcpus: 8, memoryMB: 32768, diskGB: 160, hourlyList: 0.268044},
+	{slug: "n2-standard-4", vcpus: 4, memoryMB: 16384, diskGB: 100, hourlyList: 0.194236},
+	{slug: "n2-standard-8", vcpus: 8, memoryMB: 32768, diskGB: 160, hourlyList: 0.388472},
+	{slug: "n2-standard-16", vcpus: 16, memoryMB: 65536, diskGB: 320, hourlyList: 0.776944},
+	{slug: "c3-standard-4", vcpus: 4, memoryMB: 16384, diskGB: 100, hourlyList: 0.208808},
+	{slug: "c3-standard-8", vcpus: 8, memoryMB: 32768, diskGB: 160, hourlyList: 0.417616},
+	{slug: "c3-standard-22", vcpus: 22, memoryMB: 88064, diskGB: 320, hourlyList: 1.148444},
+
+	// NVIDIA L4 (G2)
+	{slug: "g2-standard-4", vcpus: 4, memoryMB: 16384, diskGB: 200, hourlyList: 0.7068, gpu: &GPUSpec{Count: 1, Model: "L4", Vram: 24, VramUnit: "GiB"}},
+	{slug: "g2-standard-48", vcpus: 48, memoryMB: 196608, diskGB: 1000, hourlyList: 4.5572, gpu: &GPUSpec{Count: 4, Model: "L4", Vram: 96, VramUnit: "GiB"}},
+
+	// NVIDIA A100 40GB / 80GB (A2)
+	{slug: "a2-highgpu-1g", vcpus: 12, memoryMB: 87040, diskGB: 500, hourlyList: 3.673382, gpu: &GPUSpec{Count: 1, Model: "A100-40GB", Vram: 40, VramUnit: "GiB"}, gpuRegions: []string{"us-central1", "us-east1", "us-west1", "europe-west4", "asia-southeast1"}},
+	{slug: "a2-highgpu-8g", vcpus: 96, memoryMB: 696320, diskGB: 3000, hourlyList: 29.387056, gpu: &GPUSpec{Count: 8, Model: "A100-40GB", Vram: 320, VramUnit: "GiB"}, gpuRegions: []string{"us-central1", "us-east1", "us-west1", "europe-west4"}},
+	{slug: "a2-ultragpu-1g", vcpus: 12, memoryMB: 174080, diskGB: 500, hourlyList: 5.0686, gpu: &GPUSpec{Count: 1, Model: "A100-80GB", Vram: 80, VramUnit: "GiB"}, gpuRegions: []string{"us-central1", "us-east4", "europe-west4"}},
+	{slug: "a2-ultragpu-8g", vcpus: 96, memoryMB: 1392640, diskGB: 3000, hourlyList: 40.5488, gpu: &GPUSpec{Count: 8, Model: "A100-80GB", Vram: 640, VramUnit: "GiB"}, gpuRegions: []string{"us-central1", "us-east4", "europe-west4"}},
+
+	// NVIDIA H100 80GB & H200 141GB (A3)
+	{slug: "a3-highgpu-8g", vcpus: 208, memoryMB: 1914880, diskGB: 6000, hourlyList: 88.49, gpu: &GPUSpec{Count: 8, Model: "H100", Vram: 640, VramUnit: "GiB"}, gpuRegions: []string{"us-central1", "us-west1", "us-east4", "europe-west4"}},
+	{slug: "a3-ultragpu-8g", vcpus: 224, memoryMB: 3022848, diskGB: 6000, hourlyList: 109.90, gpu: &GPUSpec{Count: 8, Model: "H200", Vram: 1128, VramUnit: "GiB"}, gpuRegions: []string{"us-central1", "us-east4", "europe-west4"}},
+}
+
+func isGCPGPUSlug(slug string) bool {
+	s := strings.ToLower(slug)
+	return strings.HasPrefix(s, "g2-") || strings.HasPrefix(s, "a2-") || strings.HasPrefix(s, "a3-")
+}
+
+type gcpRegionList struct {
+	Items []struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Status      string `json:"status"`
+	} `json:"items"`
+}
+
+func (b *gcpCloud) Reachable(ctx context.Context) error {
+	endpoint := fmt.Sprintf("%s/projects/%s/regions?maxResults=1", b.client.apiBase(), url.PathEscape(b.client.projectID))
+	var out gcpRegionList
+	if err := b.client.do(ctx, http.MethodGet, endpoint, &out); err != nil {
+		return fmt.Errorf("configured GCP account unreachable: %w", err)
+	}
+	return nil
+}
+
+func (b *gcpCloud) fetchRegionSlugs(ctx context.Context) ([]RegionInfo, error) {
+	endpoint := fmt.Sprintf("%s/projects/%s/regions", b.client.apiBase(), url.PathEscape(b.client.projectID))
+	var out gcpRegionList
+	if err := b.client.do(ctx, http.MethodGet, endpoint, &out); err != nil {
+		return nil, fmt.Errorf("list GCP regions: %w", err)
+	}
+	allSizeSlugs := make([]string, 0, len(gcpCatalog))
+	for _, sku := range gcpCatalog {
+		allSizeSlugs = append(allSizeSlugs, sku.slug)
+	}
+	regions := make([]RegionInfo, 0, len(out.Items))
+	for _, r := range out.Items {
+		name := r.Description
+		if name == "" {
+			name = r.Name
+		}
+		regions = append(regions, RegionInfo{
+			Slug:      r.Name,
+			Name:      name,
+			Available: r.Status == "" || strings.EqualFold(r.Status, "UP"),
+			Features:  []string{"virtio", "ipv6", "metadata"},
+			Sizes:     allSizeSlugs,
+		})
+	}
+	sort.Slice(regions, func(i, j int) bool { return regions[i].Slug < regions[j].Slug })
+	return regions, nil
+}
+
+func (b *gcpCloud) ListRegions(ctx context.Context) ([]RegionInfo, error) {
+	return b.fetchRegionSlugs(ctx)
+}
+
+func (b *gcpCloud) ListSizes(ctx context.Context) ([]SizeInfo, error) {
+	regionInfos, err := b.fetchRegionSlugs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	availSlugs := make([]string, 0, len(regionInfos))
+	availSet := make(map[string]bool, len(regionInfos))
+	for _, r := range regionInfos {
+		if r.Available {
+			availSlugs = append(availSlugs, r.Slug)
+			availSet[r.Slug] = true
+		}
+	}
+
+	sizes := make([]SizeInfo, 0, len(gcpCatalog))
+	for _, sku := range gcpCatalog {
+		isGPU := sku.gpu != nil
+		var regions []string
+		if len(sku.gpuRegions) > 0 {
+			for _, r := range sku.gpuRegions {
+				if availSet[r] {
+					regions = append(regions, r)
+				}
+			}
+			if len(regions) == 0 {
+				regions = append(regions, availSlugs...)
+			}
+		} else {
+			regions = append(regions, availSlugs...)
+		}
+		var gpuCopy *GPUSpec
+		if sku.gpu != nil {
+			g := *sku.gpu
+			gpuCopy = &g
+		}
+		sizes = append(sizes, SizeInfo{
+			Slug:         sku.slug,
+			Vcpus:        sku.vcpus,
+			MemoryMB:     sku.memoryMB,
+			DiskGB:       sku.diskGB,
+			Available:    len(regions) > 0,
+			Regions:      regions,
+			GPU:          gpuCopy,
+			Currency:     "USD",
+			PriceHourly:  HanzoPrice(sku.hourlyList, isGPU),
+			PriceMonthly: HanzoPrice(sku.hourlyList*hoursPerMonth, isGPU),
+		})
+	}
+	return sizes, nil
+}
+
+type gcpAggregatedInstances struct {
+	Items map[string]struct {
+		Instances []computeInstance `json:"instances"`
+	} `json:"items"`
+}
+
+func gcpShortSegment(urlOrName string) string {
+	if idx := strings.LastIndex(urlOrName, "/"); idx >= 0 {
+		return urlOrName[idx+1:]
+	}
+	return urlOrName
+}
+
+func isGKEWorkerInstance(inst *computeInstance) bool {
+	if _, ok := inst.Labels["goog-gke-node"]; ok {
+		return true
+	}
+	if _, ok := inst.Labels["goog-k8s-cluster-name"]; ok {
+		return true
+	}
+	return false
+}
+
+func gcpMachine(inst *computeInstance) *Machine {
+	zone := gcpShortSegment(inst.Zone)
+	region := zone
+	if idx := strings.LastIndex(zone, "-"); idx > 0 {
+		region = zone[:idx]
+	}
+	mtype := gcpShortSegment(inst.MachineType)
+	state := inst.Status
+	switch strings.ToUpper(inst.Status) {
+	case "RUNNING":
+		state = "Running"
+	case "TERMINATED", "STOPPED", "SUSPENDED":
+		state = "Stopped"
+	case "PROVISIONING", "STAGING":
+		state = "Starting"
+	case "STOPPING", "SUSPENDING":
+		state = "Stopping"
+	}
+	m := &Machine{
+		Name:        inst.Name,
+		Id:          inst.Name,
+		CreatedTime: getLocalTimestamp(inst.CreationTimestamp),
+		UpdatedTime: getLocalTimestamp(inst.LastStartTimestamp),
+		DisplayName: inst.Name,
+		Region:      region,
+		Zone:        zone,
+		Size:        mtype,
+		Type:        mtype,
+		State:       state,
+		Image:       inst.SourceMachineImage,
+		CpuSize:     inst.CpuPlatform,
+		Tag:         formatCanonicalTags(inst.Labels),
+	}
+	if len(inst.NetworkInterfaces) > 0 {
+		if len(inst.NetworkInterfaces[0].AccessConfigs) > 0 {
+			m.PublicIp = inst.NetworkInterfaces[0].AccessConfigs[0].NatIP
+		}
+		m.PrivateIp = inst.NetworkInterfaces[0].NetworkIP
+	}
+	return m
+}
+
+func (b *gcpCloud) aggregatedInstances(ctx context.Context, filter string) ([]computeInstance, error) {
+	endpoint := fmt.Sprintf("%s/projects/%s/aggregated/instances", b.client.apiBase(), url.PathEscape(b.client.projectID))
+	if filter != "" {
+		endpoint += "?filter=" + url.QueryEscape(filter)
+	}
+	var agg gcpAggregatedInstances
+	if err := b.client.do(ctx, http.MethodGet, endpoint, &agg); err != nil {
+		return nil, fmt.Errorf("list GCP instances: %w", err)
+	}
+	var out []computeInstance
+	for _, scope := range agg.Items {
+		out = append(out, scope.Instances...)
+	}
+	return out, nil
+}
+
+func (b *gcpCloud) ListOrgMachines(ctx context.Context, org, project string) ([]*Machine, error) {
+	wantOrg := gcpSanitizeLabel(org)
+	filter := fmt.Sprintf("labels.%s=%s", orgTagKey, wantOrg)
+	if project != "" {
+		filter += fmt.Sprintf(" AND labels.%s=%s", projectTagKey, gcpSanitizeLabel(project))
+	}
+	items, err := b.aggregatedInstances(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	var machines []*Machine
+	for i := range items {
+		m := gcpMachine(&items[i])
+		if orgFromTag(m.Tag) != wantOrg {
+			continue
+		}
+		if project != "" && projectFromTag(m.Tag) != gcpSanitizeLabel(project) {
+			continue
+		}
+		machines = append(machines, m)
+	}
+	return machines, nil
+}
+
+func (b *gcpCloud) ListMeteredMachines(ctx context.Context) ([]*Machine, error) {
+	items, err := b.aggregatedInstances(ctx, "status=RUNNING")
+	if err != nil {
+		return nil, err
+	}
+	var machines []*Machine
+	for i := range items {
+		if isGKEWorkerInstance(&items[i]) {
+			continue
+		}
+		if items[i].Labels[orgTagKey] == "" {
+			continue
+		}
+		machines = append(machines, gcpMachine(&items[i]))
+	}
+	return machines, nil
+}
+
+func (b *gcpCloud) GetOrgMachine(ctx context.Context, org, id string) (*Machine, error) {
+	items, err := b.aggregatedInstances(ctx, fmt.Sprintf("name=%s", id))
+	if err != nil {
+		return nil, err
+	}
+	wantOrg := gcpSanitizeLabel(org)
+	for i := range items {
+		if items[i].Name != id {
+			continue
+		}
+		m := gcpMachine(&items[i])
+		if orgFromTag(m.Tag) != wantOrg {
+			return nil, nil
+		}
+		return m, nil
+	}
+	return nil, nil
+}
+
+func (b *gcpCloud) LaunchOrgMachine(ctx context.Context, org, project string, spec *CreateMachineSpec) (*Machine, error) {
+	clone := *spec
+	clone.Tags = sanitizeTags(org, project, spec)
+	// Carry env: tags through to buildBotUserData without putting them in labels.
+	for k, v := range spec.Tags {
+		if strings.HasPrefix(k, "env:") {
+			clone.Tags[k] = v
+		}
+	}
+	return b.client.createMachineCtx(ctx, &clone)
+}
+
+func (b *gcpCloud) DeleteOrgMachine(ctx context.Context, org, id string) error {
+	m, err := b.GetOrgMachine(ctx, org, id)
+	if err != nil {
+		return err
+	}
+	if m == nil {
+		return fmt.Errorf("machine %q not found for this org", id)
+	}
+	if err := b.client.DeleteMachine(ctx, m.Zone, id); err != nil {
+		return fmt.Errorf("delete GCP instance %s: %w", id, err)
+	}
+	EmitCompute(org, ComputeDestroyed, m, 0)
+	return nil
 }
