@@ -127,10 +127,14 @@ func RegisterCredentials(f func() []Credential) {
 
 // cloudProviders lists every configured platform cloud account:
 //  1. Active Provider rows supplied via RegisterCredentials (platformOwner),
-//     which may span AWS, Google Cloud, DigitalOcean, Hetzner, Azure, etc.
+//     which may hold multiple accounts across AWS, Google Cloud, DigitalOcean,
+//     Hetzner, Azure, etc.
 //  2. Carried platform clouds when egress is registered (default DigitalOcean,
-//     or comma-separated PLATFORM_PROVIDERS such as "DigitalOcean,Hetzner"),
-//     merged without duplicating a cloud already declared by RegisterCredentials.
+//     or comma-separated PLATFORM_PROVIDERS supporting both "Provider" and
+//     "Provider/account" entries such as
+//     "DigitalOcean/primary,DigitalOcean/backup,Hetzner/eu,Hetzner/us"),
+//     merged without duplicating an identical (provider, account) pair already
+//     declared by RegisterCredentials.
 func cloudProviders() []cloudProvider {
 	credentialsMu.RLock()
 	f := credentials
@@ -138,29 +142,52 @@ func cloudProviders() []cloudProvider {
 
 	var out []cloudProvider
 	seen := map[string]bool{}
+	seenProvider := map[string]bool{}
+	keyOf := func(provider, name string) string {
+		return strings.ToLower(strings.TrimSpace(provider)) + "/" + strings.ToLower(strings.TrimSpace(name))
+	}
 	if f != nil {
 		for _, c := range f() {
+			k := keyOf(c.Provider, c.Name)
+			if seen[k] {
+				continue
+			}
 			out = append(out, cloudProvider{
 				provider: c.Provider, name: c.Name,
 				keyID: c.KeyID, secret: c.Secret, region: c.Region,
 			})
-			seen[strings.ToLower(c.Provider)] = true
+			seen[k] = true
+			seenProvider[strings.ToLower(strings.TrimSpace(c.Provider))] = true
 		}
 	}
 	if carrierRegistered() {
 		raw := strings.TrimSpace(os.Getenv("PLATFORM_PROVIDERS"))
 		if raw == "" {
-			if !seen[strings.ToLower(providerDigitalOcean)] {
+			if !seenProvider[strings.ToLower(providerDigitalOcean)] {
 				out = append(out, cloudProvider{provider: providerDigitalOcean})
 			}
 		} else {
-			for _, p := range strings.Split(raw, ",") {
-				p = strings.TrimSpace(p)
-				if p == "" || seen[strings.ToLower(p)] {
+			for _, entry := range strings.Split(raw, ",") {
+				entry = strings.TrimSpace(entry)
+				if entry == "" {
 					continue
 				}
-				seen[strings.ToLower(p)] = true
-				out = append(out, cloudProvider{provider: p})
+				provider, acct, hasAcct := strings.Cut(entry, "/")
+				provider = strings.TrimSpace(provider)
+				acct = strings.TrimSpace(acct)
+				if provider == "" {
+					continue
+				}
+				if !hasAcct && seenProvider[strings.ToLower(provider)] {
+					continue
+				}
+				k := keyOf(provider, acct)
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				seenProvider[strings.ToLower(provider)] = true
+				out = append(out, cloudProvider{provider: provider, name: acct})
 			}
 		}
 	}
