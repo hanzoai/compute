@@ -19,7 +19,7 @@ import (
 	"strings"
 
 	"github.com/hanzoai/iamsdk/v2/iamsdk"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 )

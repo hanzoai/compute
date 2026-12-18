@@ -20,7 +20,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/authz"
 	"github.com/hanzoai/compute/util"

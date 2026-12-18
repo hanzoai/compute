@@ -26,8 +26,8 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/zap-proto/fiber/v3/middleware/adaptor"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/fiber/v3/middleware/adaptor"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/authz"
 	"github.com/hanzoai/compute/object"

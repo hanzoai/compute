@@ -17,7 +17,7 @@ package routers
 import (
 	"testing"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 )

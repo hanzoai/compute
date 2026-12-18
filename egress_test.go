@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/hanzoai/egress/spend"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/service"
 )

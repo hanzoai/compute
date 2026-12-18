@@ -20,7 +20,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // TestComputerIsDeclared proves the address is a TYPED op, not merely a route:

@@ -22,7 +22,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 	"github.com/hanzoai/compute/service"
@@ -323,8 +323,8 @@ func TestListKubernetesClustersEmptyWithoutProvider(t *testing.T) {
 	h := func(fn func(*ApiController)) zip.Handler {
 		return func(c *zip.Ctx) error { fn(New(c)); return nil }
 	}
-	app.Get("/v1/k8s/clusters", h((*ApiController).ListComputeKubernetesClusters))
-	app.Post("/v1/k8s/clusters", h((*ApiController).CreateComputeKubernetesCluster))
+	app.Raw("GET", "/v1/k8s/clusters", h((*ApiController).ListComputeKubernetesClusters))
+	app.Raw("POST", "/v1/k8s/clusters", h((*ApiController).CreateComputeKubernetesCluster))
 
 	// Tenant-less read still fails closed.
 	if body := get(t, app, "/v1/k8s/clusters", ""); !strings.Contains(body, refuseNoOrg) {

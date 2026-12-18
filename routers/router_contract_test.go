@@ -20,7 +20,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // route is one entry of the public HTTP contract: the verb, the path template,

@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 )
@@ -57,12 +57,12 @@ func poolWire(t *testing.T) *zip.App {
 	handler := func(fn func(*ApiController)) zip.Handler {
 		return func(c *zip.Ctx) error { fn(New(c)); return nil }
 	}
-	app.Get("/v1/pools", handler((*ApiController).GetNodePools))
-	app.Get("/v1/pools/:owner/:name", handler((*ApiController).GetNodePool))
-	app.Put("/v1/pools/:owner/:name", handler((*ApiController).UpdateNodePool))
-	app.Delete("/v1/pools/:owner/:name", handler((*ApiController).DeleteNodePool))
-	app.Post("/v1/pools", handler((*ApiController).CreateNodePool))
-	app.Put("/v1/pools/:owner/:name/size", handler((*ApiController).ScaleNodePool))
+	app.Raw("GET", "/v1/pools", handler((*ApiController).GetNodePools))
+	app.Raw("GET", "/v1/pools/:owner/:name", handler((*ApiController).GetNodePool))
+	app.Raw("PUT", "/v1/pools/:owner/:name", handler((*ApiController).UpdateNodePool))
+	app.Raw("DELETE", "/v1/pools/:owner/:name", handler((*ApiController).DeleteNodePool))
+	app.Raw("POST", "/v1/pools", handler((*ApiController).CreateNodePool))
+	app.Raw("PUT", "/v1/pools/:owner/:name/size", handler((*ApiController).ScaleNodePool))
 	return app
 }
 

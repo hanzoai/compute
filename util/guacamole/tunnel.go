@@ -23,7 +23,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/zap-proto/zip/wsx"
+	"zap-proto.io/zip/wsx"
 )
 
 type Tunnel struct {

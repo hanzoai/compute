@@ -19,7 +19,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	_ "github.com/hanzoai/sqlite"
+	_ "hanzo.ai/sqlite"
 )
 
 // TestDSNAppliesTheDurabilityProfile opens a real file and asks the database

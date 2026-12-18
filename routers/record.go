@@ -17,7 +17,7 @@ package routers
 import (
 	"fmt"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 	"github.com/hanzoai/compute/util"

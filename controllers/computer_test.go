@@ -27,7 +27,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/service"
 )
@@ -102,7 +102,7 @@ func computerWire(t *testing.T) *zip.App {
 	t.Helper()
 	app := zip.New(zip.Config{ReadBufferSize: 16384})
 	app.Use(zip.H(RawComputerForMachine))
-	zip.Post(app, "/v1/machines/:owner/:name/computer", Computer)
+	app.Post("/v1/machines/:owner/:name/computer", Computer)
 	return app
 }
 

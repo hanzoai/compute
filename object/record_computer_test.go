@@ -20,7 +20,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // TestComputerBodyIsNeverAudited is the logging half of the computer tunnel's

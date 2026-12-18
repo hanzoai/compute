@@ -14,11 +14,11 @@
 
 package routers
 
-//go:generate go run github.com/zap-proto/zip/cmd/zipdoc
+//go:generate go run zap-proto.io/zip/cmd/zipdoc
 
 import (
-	"github.com/zap-proto/zip"
-	"github.com/zap-proto/zip/middleware"
+	"zap-proto.io/zip"
+	"zap-proto.io/zip/middleware"
 
 	"github.com/hanzoai/compute/controllers"
 )
@@ -91,7 +91,7 @@ func Route(app *zip.App) {
 // reach it through zip.Here without a wire. An untyped route would appear in
 // none of those.
 func registerHealth(app *zip.App) {
-	zip.Get[Ping, Health](app, "/v1/health", health,
+	app.Get[Ping, Health]("/v1/health", health,
 		zip.WithSummary("Report whether visor can reach its store"),
 		zip.WithOperationID("health"),
 		zip.WithTags("Health"),
@@ -102,8 +102,8 @@ func registerHealth(app *zip.App) {
 // (/readyz, /healthz) ahead of static and authz filters so k8s Service routing
 // strictly follows active single-writer lease ownership.
 func registerProbes(app *zip.App) {
-	app.Get("/readyz", readyz)
-	app.Get("/healthz", healthz)
+	app.Raw("GET", "/readyz", readyz)
+	app.Raw("GET", "/healthz", healthz)
 }
 
 // registerAgent declares a machine's AGENT — the record that it runs the
@@ -124,22 +124,22 @@ func registerProbes(app *zip.App) {
 // ordering rule that turns out not to be one, so TestAgentsIsNotAMachineId
 // asserts which handler answers.
 func registerAgent(app *zip.App) {
-	zip.Get(app, "/v1/machines/agents", controllers.ListAgents,
+	app.Get("/v1/machines/agents", controllers.ListAgents,
 		zip.WithSummary("List the caller org's agent bindings"),
 		zip.WithOperationID("listAgents"),
 		zip.WithTags("AgentBinding"),
 	)
-	zip.Put(app, "/v1/machines/:owner/:name/agent", controllers.BindAgent,
+	app.Put("/v1/machines/:owner/:name/agent", controllers.BindAgent,
 		zip.WithSummary("Bind a cloud Agent to a machine"),
 		zip.WithOperationID("bindAgent"),
 		zip.WithTags("AgentBinding"),
 	)
-	zip.Get(app, "/v1/machines/:owner/:name/agent", controllers.GetAgent,
+	app.Get("/v1/machines/:owner/:name/agent", controllers.GetAgent,
 		zip.WithSummary("Read a machine's agent binding"),
 		zip.WithOperationID("getAgent"),
 		zip.WithTags("AgentBinding"),
 	)
-	zip.Delete(app, "/v1/machines/:owner/:name/agent", controllers.UnbindAgent,
+	app.Delete("/v1/machines/:owner/:name/agent", controllers.UnbindAgent,
 		zip.WithSummary("Unbind a machine's agent"),
 		zip.WithOperationID("unbindAgent"),
 		zip.WithTags("AgentBinding"),
@@ -150,87 +150,87 @@ func registerAgent(app *zip.App) {
 // by router_contract_test.go: a route added here without a contract line fails,
 // and so does a contract line with no route.
 func registerAPI(app *zip.App) {
-	app.Post("/v1/signin", h((*controllers.ApiController).Signin))
-	app.Post("/v1/signout", h((*controllers.ApiController).Signout))
-	app.Get("/v1/account", h((*controllers.ApiController).GetAccount))
+	app.Raw("POST", "/v1/signin", h((*controllers.ApiController).Signin))
+	app.Raw("POST", "/v1/signout", h((*controllers.ApiController).Signout))
+	app.Raw("GET", "/v1/account", h((*controllers.ApiController).GetAccount))
 
-	app.Get("/v1/records", h((*controllers.ApiController).GetRecords))
-	app.Get("/v1/records/:owner/:name", h((*controllers.ApiController).GetRecord))
-	app.Put("/v1/records/:owner/:name", h((*controllers.ApiController).UpdateRecord))
-	app.Post("/v1/records", h((*controllers.ApiController).AddRecord))
-	app.Delete("/v1/records/:owner/:name", h((*controllers.ApiController).DeleteRecord))
+	app.Raw("GET", "/v1/records", h((*controllers.ApiController).GetRecords))
+	app.Raw("GET", "/v1/records/:owner/:name", h((*controllers.ApiController).GetRecord))
+	app.Raw("PUT", "/v1/records/:owner/:name", h((*controllers.ApiController).UpdateRecord))
+	app.Raw("POST", "/v1/records", h((*controllers.ApiController).AddRecord))
+	app.Raw("DELETE", "/v1/records/:owner/:name", h((*controllers.ApiController).DeleteRecord))
 
 	// Committing a record writes its BLOCK on the chain (object.Record.Block);
 	// querying reads it back. One noun, written and read.
-	app.Put("/v1/records/:owner/:name/block", h((*controllers.ApiController).CommitRecord))
-	app.Get("/v1/records/:owner/:name/block", h((*controllers.ApiController).QueryRecord))
+	app.Raw("PUT", "/v1/records/:owner/:name/block", h((*controllers.ApiController).CommitRecord))
+	app.Raw("GET", "/v1/records/:owner/:name/block", h((*controllers.ApiController).QueryRecord))
 
 	// An asset is a resource. The collection lists and creates; the item, named
 	// by its (owner, name) key, is read, replaced and removed.
-	app.Get("/v1/assets", h((*controllers.ApiController).GetAssets))
-	app.Post("/v1/assets", h((*controllers.ApiController).AddAsset))
-	app.Get("/v1/assets/:owner/:name", h((*controllers.ApiController).GetAsset))
-	app.Put("/v1/assets/:owner/:name", h((*controllers.ApiController).UpdateAsset))
-	app.Delete("/v1/assets/:owner/:name", h((*controllers.ApiController).DeleteAsset))
+	app.Raw("GET", "/v1/assets", h((*controllers.ApiController).GetAssets))
+	app.Raw("POST", "/v1/assets", h((*controllers.ApiController).AddAsset))
+	app.Raw("GET", "/v1/assets/:owner/:name", h((*controllers.ApiController).GetAsset))
+	app.Raw("PUT", "/v1/assets/:owner/:name", h((*controllers.ApiController).UpdateAsset))
+	app.Raw("DELETE", "/v1/assets/:owner/:name", h((*controllers.ApiController).DeleteAsset))
 
 	// A provider holds a cloud credential, so the authorization on each address
 	// is the one the verb spelling had: the seam reads the (owner, name) out of
 	// the path (see pathTarget) and compares it to the subject exactly as before.
-	app.Get("/v1/providers", h((*controllers.ApiController).GetProviders))
-	app.Post("/v1/providers", h((*controllers.ApiController).AddProvider))
-	app.Get("/v1/providers/:owner/:name", h((*controllers.ApiController).GetProvider))
-	app.Put("/v1/providers/:owner/:name", h((*controllers.ApiController).UpdateProvider))
-	app.Delete("/v1/providers/:owner/:name", h((*controllers.ApiController).DeleteProvider))
+	app.Raw("GET", "/v1/providers", h((*controllers.ApiController).GetProviders))
+	app.Raw("POST", "/v1/providers", h((*controllers.ApiController).AddProvider))
+	app.Raw("GET", "/v1/providers/:owner/:name", h((*controllers.ApiController).GetProvider))
+	app.Raw("PUT", "/v1/providers/:owner/:name", h((*controllers.ApiController).UpdateProvider))
+	app.Raw("DELETE", "/v1/providers/:owner/:name", h((*controllers.ApiController).DeleteProvider))
 
 	// Canonical /v1 resell compute surface — cached DigitalOcean catalog and
 	// per-org machines over the configured cloud account (controllers/compute.go).
-	app.Get("/v1/regions", h((*controllers.ApiController).GetComputeRegions))
-	app.Get("/v1/sizes", h((*controllers.ApiController).GetComputeSizes))
-	app.Get("/v1/gpus", h((*controllers.ApiController).GetComputeGPUs))
+	app.Raw("GET", "/v1/regions", h((*controllers.ApiController).GetComputeRegions))
+	app.Raw("GET", "/v1/sizes", h((*controllers.ApiController).GetComputeSizes))
+	app.Raw("GET", "/v1/gpus", h((*controllers.ApiController).GetComputeGPUs))
 	// ONE machines collection. It answers from the organization's own providers
 	// and from the house account, keyed the one way (owner, name), with Source
 	// saying which. There is no second address to join against.
-	app.Get("/v1/machines", h((*controllers.ApiController).ListMachines))
-	app.Post("/v1/machines", h((*controllers.ApiController).LaunchComputeMachine))
+	app.Raw("GET", "/v1/machines", h((*controllers.ApiController).ListMachines))
+	app.Raw("POST", "/v1/machines", h((*controllers.ApiController).LaunchComputeMachine))
 	registerAgent(app)
 	// A machine's COMPUTE surface: one TYPED op over the Zero Trust fabric,
 	// with a raw response writer so hanzod's status/Content-Type/body survive
 	// byte-for-byte. The address sits on the machine noun, not in a second
 	// controller family.
 	registerComputer(app)
-	app.Get("/v1/machines/:owner/:name", h((*controllers.ApiController).GetMachine))
-	app.Put("/v1/machines/:owner/:name", h((*controllers.ApiController).UpdateMachine))
-	app.Delete("/v1/machines/:owner/:name", h((*controllers.ApiController).DeleteMachine))
+	app.Raw("GET", "/v1/machines/:owner/:name", h((*controllers.ApiController).GetMachine))
+	app.Raw("PUT", "/v1/machines/:owner/:name", h((*controllers.ApiController).UpdateMachine))
+	app.Raw("DELETE", "/v1/machines/:owner/:name", h((*controllers.ApiController).DeleteMachine))
 	// Unified /v1/k8s noun — the ONE Kubernetes surface: DOKS cluster lifecycle
 	// (list / detail+nodes / create / delete) plus the worker NODES on the fleet.
-	app.Get("/v1/k8s/providers", h((*controllers.ApiController).ListComputeKubernetesProviders))
-	app.Get("/v1/k8s/clusters", h((*controllers.ApiController).ListComputeKubernetesClusters))
-	app.Post("/v1/k8s/clusters", h((*controllers.ApiController).CreateComputeKubernetesCluster))
-	app.Get("/v1/k8s/clusters/:id", h((*controllers.ApiController).GetComputeKubernetesCluster))
-	app.Delete("/v1/k8s/clusters/:id", h((*controllers.ApiController).DeleteComputeKubernetesCluster))
+	app.Raw("GET", "/v1/k8s/providers", h((*controllers.ApiController).ListComputeKubernetesProviders))
+	app.Raw("GET", "/v1/k8s/clusters", h((*controllers.ApiController).ListComputeKubernetesClusters))
+	app.Raw("POST", "/v1/k8s/clusters", h((*controllers.ApiController).CreateComputeKubernetesCluster))
+	app.Raw("GET", "/v1/k8s/clusters/:id", h((*controllers.ApiController).GetComputeKubernetesCluster))
+	app.Raw("DELETE", "/v1/k8s/clusters/:id", h((*controllers.ApiController).DeleteComputeKubernetesCluster))
 	// The worker NODES are a TYPED op. Every other line in this table registers a
 	// handler and nothing else: the route exists on the wire and in none of the
 	// projections, so the OpenAPI document, the MCP tool list, the CLI and the
 	// generated SDKs do not know it is there. This one is declared with its In and
 	// Out, so it appears in all of them — and cloud, which folds these nodes into
 	// the fleet, can be generated against it instead of hand-written to match.
-	zip.Get[controllers.Scope, controllers.Nodes](app, "/v1/k8s/nodes", controllers.ListNodes,
+	app.Get[controllers.Scope, controllers.Nodes]("/v1/k8s/nodes", controllers.ListNodes,
 		zip.WithSummary("List the org's managed-Kubernetes worker nodes as machines"),
 		zip.WithOperationID("nodes"),
 		zip.WithTags("Compute"),
 	)
-	app.Get("/v1/images", h((*controllers.ApiController).ListImages))
-	app.Post("/v1/images", h((*controllers.ApiController).CreateImage))
+	app.Raw("GET", "/v1/images", h((*controllers.ApiController).ListImages))
+	app.Raw("POST", "/v1/images", h((*controllers.ApiController).CreateImage))
 
-	app.Get("/v1/sessions", h((*controllers.ApiController).GetSessions))
-	app.Get("/v1/sessions/:owner/:name", h((*controllers.ApiController).GetConnSession))
-	app.Put("/v1/sessions/:owner/:name", h((*controllers.ApiController).UpdateSession))
-	app.Post("/v1/sessions", h((*controllers.ApiController).AddSession))
-	app.Delete("/v1/sessions/:owner/:name", h((*controllers.ApiController).DeleteSession))
+	app.Raw("GET", "/v1/sessions", h((*controllers.ApiController).GetSessions))
+	app.Raw("GET", "/v1/sessions/:owner/:name", h((*controllers.ApiController).GetConnSession))
+	app.Raw("PUT", "/v1/sessions/:owner/:name", h((*controllers.ApiController).UpdateSession))
+	app.Raw("POST", "/v1/sessions", h((*controllers.ApiController).AddSession))
+	app.Raw("DELETE", "/v1/sessions/:owner/:name", h((*controllers.ApiController).DeleteSession))
 	// Starting and stopping both write the session's STATUS — connected, or
 	// disconnected. One address, because it is one property.
-	app.Put("/v1/sessions/:owner/:name/status", h((*controllers.ApiController).StartSession))
-	app.Delete("/v1/sessions/:owner/:name/status", h((*controllers.ApiController).StopSession))
+	app.Raw("PUT", "/v1/sessions/:owner/:name/status", h((*controllers.ApiController).StartSession))
+	app.Raw("DELETE", "/v1/sessions/:owner/:name/status", h((*controllers.ApiController).StopSession))
 
 	// Neither of these is a tunnel on an asset, which is what they were called.
 	//
@@ -242,34 +242,34 @@ func registerAPI(app *zip.App) {
 	// Separating them puts each with the thing it is about: creating belongs to
 	// the collection that holds the created, and the connection belongs to the
 	// session it connects to.
-	app.Post("/v1/assets/:owner/:name/sessions", h((*controllers.ApiController).AddAssetTunnel))
-	app.Get("/v1/sessions/:owner/:name/connection", h((*controllers.ApiController).GetAssetTunnel))
+	app.Raw("POST", "/v1/assets/:owner/:name/sessions", h((*controllers.ApiController).AddAssetTunnel))
+	app.Raw("GET", "/v1/sessions/:owner/:name/connection", h((*controllers.ApiController).GetAssetTunnel))
 
-	app.Get("/v1/pools", h((*controllers.ApiController).GetNodePools))
-	app.Post("/v1/pools", h((*controllers.ApiController).CreateNodePool))
-	app.Get("/v1/pools/:owner/:name", h((*controllers.ApiController).GetNodePool))
-	app.Put("/v1/pools/:owner/:name", h((*controllers.ApiController).UpdateNodePool))
-	app.Delete("/v1/pools/:owner/:name", h((*controllers.ApiController).DeleteNodePool))
+	app.Raw("GET", "/v1/pools", h((*controllers.ApiController).GetNodePools))
+	app.Raw("POST", "/v1/pools", h((*controllers.ApiController).CreateNodePool))
+	app.Raw("GET", "/v1/pools/:owner/:name", h((*controllers.ApiController).GetNodePool))
+	app.Raw("PUT", "/v1/pools/:owner/:name", h((*controllers.ApiController).UpdateNodePool))
+	app.Raw("DELETE", "/v1/pools/:owner/:name", h((*controllers.ApiController).DeleteNodePool))
 	// How many nodes the pool runs is a property of the pool, so scaling is
 	// writing that property — not a verb of its own.
-	app.Put("/v1/pools/:owner/:name/size", h((*controllers.ApiController).ScaleNodePool))
+	app.Raw("PUT", "/v1/pools/:owner/:name/size", h((*controllers.ApiController).ScaleNodePool))
 
-	app.Get("/v1/plans", h((*controllers.ApiController).GetPlans))
-	app.Get("/v1/plans/:owner/:name", h((*controllers.ApiController).GetPlan))
-	app.Post("/v1/plans", h((*controllers.ApiController).AddPlan))
-	app.Put("/v1/plans/:owner/:name", h((*controllers.ApiController).UpdatePlan))
-	app.Delete("/v1/plans/:owner/:name", h((*controllers.ApiController).DeletePlan))
+	app.Raw("GET", "/v1/plans", h((*controllers.ApiController).GetPlans))
+	app.Raw("GET", "/v1/plans/:owner/:name", h((*controllers.ApiController).GetPlan))
+	app.Raw("POST", "/v1/plans", h((*controllers.ApiController).AddPlan))
+	app.Raw("PUT", "/v1/plans/:owner/:name", h((*controllers.ApiController).UpdatePlan))
+	app.Raw("DELETE", "/v1/plans/:owner/:name", h((*controllers.ApiController).DeletePlan))
 
-	app.Get("/v1/whitelabel", h((*controllers.ApiController).GetWhitelabel))
+	app.Raw("GET", "/v1/whitelabel", h((*controllers.ApiController).GetWhitelabel))
 
-	app.Get("/v1/volumes", h((*controllers.ApiController).GetVolumes))
-	app.Post("/v1/volumes", h((*controllers.ApiController).CreateVolume))
-	app.Get("/v1/volumes/:owner/:name", h((*controllers.ApiController).GetVolume))
-	app.Delete("/v1/volumes/:owner/:name", h((*controllers.ApiController).DeleteVolume))
+	app.Raw("GET", "/v1/volumes", h((*controllers.ApiController).GetVolumes))
+	app.Raw("POST", "/v1/volumes", h((*controllers.ApiController).CreateVolume))
+	app.Raw("GET", "/v1/volumes/:owner/:name", h((*controllers.ApiController).GetVolume))
+	app.Raw("DELETE", "/v1/volumes/:owner/:name", h((*controllers.ApiController).DeleteVolume))
 	// Which machine a volume is attached to is a RELATION, and a relation the
 	// volume has one of: writing it attaches, removing it detaches.
-	app.Put("/v1/volumes/:owner/:name/attachment", h((*controllers.ApiController).AttachVolume))
-	app.Delete("/v1/volumes/:owner/:name/attachment", h((*controllers.ApiController).DetachVolume))
+	app.Raw("PUT", "/v1/volumes/:owner/:name/attachment", h((*controllers.ApiController).AttachVolume))
+	app.Raw("DELETE", "/v1/volumes/:owner/:name/attachment", h((*controllers.ApiController).DetachVolume))
 	// How large the volume is, written.
-	app.Put("/v1/volumes/:owner/:name/size", h((*controllers.ApiController).ResizeVolume))
+	app.Raw("PUT", "/v1/volumes/:owner/:name/size", h((*controllers.ApiController).ResizeVolume))
 }

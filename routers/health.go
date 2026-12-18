@@ -19,7 +19,7 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 )

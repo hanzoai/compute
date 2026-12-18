@@ -23,7 +23,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 )
@@ -80,10 +80,10 @@ func org(t *testing.T) string {
 func wire(t *testing.T) *zip.App {
 	t.Helper()
 	app := zip.New(zip.Config{})
-	zip.Get(app, "/v1/machines/agents", ListAgents)
-	zip.Put(app, "/v1/machines/:owner/:name/agent", BindAgent)
-	zip.Get(app, "/v1/machines/:owner/:name/agent", GetAgent)
-	zip.Delete(app, "/v1/machines/:owner/:name/agent", UnbindAgent)
+	app.Get("/v1/machines/agents", ListAgents)
+	app.Put("/v1/machines/:owner/:name/agent", BindAgent)
+	app.Get("/v1/machines/:owner/:name/agent", GetAgent)
+	app.Delete("/v1/machines/:owner/:name/agent", UnbindAgent)
 	return app
 }
 

@@ -48,22 +48,22 @@ import (
 var banned = map[string]string{
 	"github.com/hanzoai/iam-v1": "archived Casdoor fork — use github.com/hanzoai/iamsdk/v2/iamsdk",
 
-	"github.com/beego/beego":   "visor's old framework — it serves on github.com/zap-proto/zip",
+	"github.com/beego/beego":   "visor's old framework — it serves on zap-proto.io/zip",
 	"github.com/astaxie/beego": "Beego's pre-rename import path — same framework, older address",
-	"github.com/gin-gonic/gin": "second web framework — visor serves on github.com/zap-proto/zip",
-	"github.com/labstack/echo": "second web framework — visor serves on github.com/zap-proto/zip",
+	"github.com/gin-gonic/gin": "second web framework — visor serves on zap-proto.io/zip",
+	"github.com/labstack/echo": "second web framework — visor serves on zap-proto.io/zip",
 	"github.com/gofiber/fiber": "second web framework — zip's engine is github.com/zap-proto/fiber, reached through zip",
 	// gorilla/mux is banned as a DIRECT router. It is allowed only as an INDIRECT
 	// require, where github.com/hanzozt/sdk-golang's websocket transport uses it
 	// internally to reach .zt services — visor never registers a route on it.
 	// See allowedIndirect below.
-	"github.com/gorilla/mux":              "second router — visor serves on github.com/zap-proto/zip",
-	"github.com/go-chi/chi":               "second router — visor serves on github.com/zap-proto/zip",
-	"github.com/julienschmidt/httprouter": "second router — visor serves on github.com/zap-proto/zip",
-	"github.com/kataras/iris":             "second web framework — visor serves on github.com/zap-proto/zip",
-	"github.com/gobuffalo/buffalo":        "second web framework — visor serves on github.com/zap-proto/zip",
-	"github.com/revel/revel":              "second web framework — visor serves on github.com/zap-proto/zip",
-	"github.com/go-martini/martini":       "second web framework — visor serves on github.com/zap-proto/zip",
+	"github.com/gorilla/mux":              "second router — visor serves on zap-proto.io/zip",
+	"github.com/go-chi/chi":               "second router — visor serves on zap-proto.io/zip",
+	"github.com/julienschmidt/httprouter": "second router — visor serves on zap-proto.io/zip",
+	"github.com/kataras/iris":             "second web framework — visor serves on zap-proto.io/zip",
+	"github.com/gobuffalo/buffalo":        "second web framework — visor serves on zap-proto.io/zip",
+	"github.com/revel/revel":              "second web framework — visor serves on zap-proto.io/zip",
+	"github.com/go-martini/martini":       "second web framework — visor serves on zap-proto.io/zip",
 	"github.com/urfave/negroni":           "second middleware stack — visor's chain is zip's",
 }
 
@@ -164,8 +164,8 @@ func TestBannedInCatchesFrameworks(t *testing.T) {
 // that is banned by the same first two path elements.
 func TestBannedInSpares(t *testing.T) {
 	for _, req := range []string{
-		"\tgithub.com/zap-proto/fiber/v3 v3.2.1\n",
-		"\tgithub.com/zap-proto/zip v1.27.0\n",
+		"\tzap-proto.io/fiber/v3 v3.2.1\n",
+		"\tzap-proto.io/zip v1.27.0\n",
 		"\tgithub.com/valyala/fasthttp v1.72.0\n",
 		"\tgithub.com/fasthttp/websocket v1.5.12\n",
 		"\tgithub.com/gorilla/websocket v1.5.4\n",
