@@ -54,9 +54,9 @@ func TestComputerBodyIsNeverAudited(t *testing.T) {
 				}
 				return err
 			}))
-			app.Post("/v1/machines/:owner/:name/computer", func(c *zip.Ctx) error { return nil })
-			app.Post("/v1/machines/:owner/:name/agent", func(c *zip.Ctx) error { return nil })
-			app.Post("/v1/machines/:owner/computer", func(c *zip.Ctx) error { return nil })
+			app.Raw("POST", "/v1/machines/:owner/:name/computer", func(c *zip.Ctx) error { return nil })
+			app.Raw("POST", "/v1/machines/:owner/:name/agent", func(c *zip.Ctx) error { return nil })
+			app.Raw("POST", "/v1/machines/:owner/computer", func(c *zip.Ctx) error { return nil })
 
 			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"approval":true,"text":"`+secret+`"}`))
 			if _, err := app.Fiber().Test(req); err != nil {

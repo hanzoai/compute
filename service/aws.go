@@ -17,6 +17,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -25,26 +26,64 @@ import (
 )
 
 type MachineAwsClient struct {
-	Client *ec2.Client
-	region string
+	Client          *ec2.Client
+	region          string
+	accessKeyID     string
+	accessKeySecret string
+	httpClient      *http.Client
+	endpointURL     string
 }
 
-func newMachineAwsClient(accessKeyId string, accessKeySecret string, region string) (MachineAwsClient, error) {
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
+func newMachineAwsClient(accessKeyId string, accessKeySecret string, region string, hc *http.Client) (MachineAwsClient, error) {
+	if region == "" {
+		region = "us-east-1"
+	}
+	if hc == nil {
+		hc = directHTTP()
+	}
+	client, err := buildEC2Client(accessKeyId, accessKeySecret, region, hc, "")
+	if err != nil {
+		return MachineAwsClient{}, err
+	}
+	return MachineAwsClient{
+		Client:          client,
+		region:          region,
+		accessKeyID:     accessKeyId,
+		accessKeySecret: accessKeySecret,
+		httpClient:      hc,
+	}, nil
+}
+
+func buildEC2Client(accessKeyId, accessKeySecret, region string, hc *http.Client, endpointURL string) (*ec2.Client, error) {
+	if region == "" {
+		region = "us-east-1"
+	}
+	if hc == nil {
+		hc = directHTTP()
+	}
+	opts := []func(*config.LoadOptions) error{
 		config.WithRegion(region),
-		config.WithCredentialsProvider(aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
+		config.WithHTTPClient(hc),
+	}
+	if accessKeyId != "" || accessKeySecret != "" {
+		opts = append(opts, config.WithCredentialsProvider(aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
 			return aws.Credentials{
 				AccessKeyID:     accessKeyId,
 				SecretAccessKey: accessKeySecret,
 			}, nil
-		})),
-	)
-	if err != nil {
-		return MachineAwsClient{}, err
+		})))
 	}
-
-	client := ec2.NewFromConfig(cfg)
-	return MachineAwsClient{Client: client, region: region}, nil
+	cfg, err := config.LoadDefaultConfig(context.TODO(), opts...)
+	if err != nil {
+		return nil, err
+	}
+	var ec2Opts []func(*ec2.Options)
+	if endpointURL != "" {
+		ec2Opts = append(ec2Opts, func(o *ec2.Options) {
+			o.BaseEndpoint = aws.String(endpointURL)
+		})
+	}
+	return ec2.NewFromConfig(cfg, ec2Opts...), nil
 }
 
 func getMachineFromAwsInstance(instance ec2Types.Instance) *Machine {
