@@ -49,6 +49,7 @@ const Name = "compute"
 // the two can never drift.
 func initState() {
 	object.InitAdapter()
+	object.RegisterOrgCloudCredentials()
 	authz.InitAuthz()
 	util.InitIpDb()
 	util.InitParser()

@@ -18,6 +18,7 @@
 package controllers
 
 import (
+	"context"
 	"strconv"
 	"strings"
 
@@ -45,6 +46,7 @@ import (
 const (
 	sourceRegistry = "registry"
 	sourceLive     = "live"
+	sourceBYOK     = "byok"
 )
 
 // machines returns every machine the organization has, from both sources,
@@ -79,6 +81,30 @@ func (c *ApiController) machines(org string) ([]*object.Machine, error) {
 					Size: m.Size, State: m.State, Tag: m.Tag,
 					CreatedTime: m.CreatedTime, ExpireTime: m.ExpireTime,
 					DisplayName: m.DisplayName, Source: sourceLive,
+				})
+				seen[m.Owner+"/"+m.Name] = true
+			}
+		}
+	}
+	// Org BYOK clouds (Hanzo KMS secrets under /compute or /cloud, plus org
+	// Provider rows with kms:// refs) surface in the same unified collection.
+	if auth := c.Ctx.Header("Authorization"); auth != "" {
+		if byok, err := service.ListOrgBYOKMachines(context.Background(), org, c.resolveComputeProject(""), auth); err == nil {
+			for _, m := range byok {
+				owner := m.Owner
+				if owner == "" {
+					owner = org
+				}
+				if seen[owner+"/"+m.Name] {
+					continue
+				}
+				seen[owner+"/"+m.Name] = true
+				rows = append(rows, &object.Machine{
+					Owner: owner, Name: m.Name, Id: m.Id, Provider: m.Provider,
+					Region: m.Region, Zone: m.Zone, Category: m.Category, Type: m.Type,
+					Size: m.Size, State: m.State, Tag: m.Tag,
+					CreatedTime: m.CreatedTime, ExpireTime: m.ExpireTime,
+					DisplayName: m.DisplayName, Source: sourceBYOK,
 				})
 			}
 		}

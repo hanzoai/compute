@@ -56,3 +56,28 @@ func RegisterCloudCredentials(owner string) {
 		return out
 	})
 }
+
+// RegisterOrgCloudCredentials teaches service how to load any tenant org's own
+// active BYOK cloud Provider rows (including multi-account Provider.Keys).
+// Credentials containing "kms://..." references are resolved on the fly in
+// service using the caller's Authorization token so plaintext keys never sit in
+// SQLite.
+func RegisterOrgCloudCredentials() {
+	service.RegisterOrgCredentials(func(org string) []service.Credential {
+		if org == "" {
+			return nil
+		}
+		providers, err := getActiveCloudProviders(org)
+		if err != nil {
+			logs.Warning("org cloud credentials: cannot read providers for %s: %v", org, err)
+			return nil
+		}
+		var out []service.Credential
+		for _, p := range providers {
+			for _, lc := range p.LaunchCredentials() {
+				out = append(out, p.credential(lc))
+			}
+		}
+		return out
+	})
+}
