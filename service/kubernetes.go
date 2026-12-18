@@ -17,6 +17,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -124,32 +125,46 @@ func RegisterCredentials(f func() []Credential) {
 	credentials = f
 }
 
-// cloudProviders lists every cloud account, from the registered source when there
-// is one. Falling back to the single configured DigitalOcean token keeps a
-// deployment that registers nothing working exactly as it did.
+// cloudProviders lists every configured platform cloud account:
+//  1. Active Provider rows supplied via RegisterCredentials (platformOwner),
+//     which may span AWS, Google Cloud, DigitalOcean, Hetzner, Azure, etc.
+//  2. Carried platform clouds when egress is registered (default DigitalOcean,
+//     or comma-separated PLATFORM_PROVIDERS such as "DigitalOcean,Hetzner"),
+//     merged without duplicating a cloud already declared by RegisterCredentials.
 func cloudProviders() []cloudProvider {
 	credentialsMu.RLock()
 	f := credentials
 	credentialsMu.RUnlock()
 
+	var out []cloudProvider
+	seen := map[string]bool{}
 	if f != nil {
-		if creds := f(); len(creds) > 0 {
-			out := make([]cloudProvider, 0, len(creds))
-			for _, c := range creds {
-				out = append(out, cloudProvider{
-					provider: c.Provider, name: c.Name,
-					keyID: c.KeyID, secret: c.Secret, region: c.Region,
-				})
-			}
-			return out
+		for _, c := range f() {
+			out = append(out, cloudProvider{
+				provider: c.Provider, name: c.Name,
+				keyID: c.KeyID, secret: c.Secret, region: c.Region,
+			})
+			seen[strings.ToLower(c.Provider)] = true
 		}
 	}
-	// The platform account carries no secret: egress attaches it. Without a
-	// carrier there is no way to reach it, so there is nothing to name.
 	if carrierRegistered() {
-		return []cloudProvider{{provider: providerDigitalOcean}}
+		raw := strings.TrimSpace(os.Getenv("PLATFORM_PROVIDERS"))
+		if raw == "" {
+			if !seen[strings.ToLower(providerDigitalOcean)] {
+				out = append(out, cloudProvider{provider: providerDigitalOcean})
+			}
+		} else {
+			for _, p := range strings.Split(raw, ",") {
+				p = strings.TrimSpace(p)
+				if p == "" || seen[strings.ToLower(p)] {
+					continue
+				}
+				seen[strings.ToLower(p)] = true
+				out = append(out, cloudProvider{provider: p})
+			}
+		}
 	}
-	return nil
+	return out
 }
 
 // account pairs a client with the credential row it was built from. The client

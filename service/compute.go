@@ -25,7 +25,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,54 +65,41 @@ func newDigitalOceanClient() (MachineDigitalOceanClient, error) {
 	return newMachineDigitalOceanClient("", "", "", hc)
 }
 
-// ComputeConfigured reports whether this process can reach the platform account
-// at all, so callers return a clean 503 instead of a cryptic client error.
-//
-// It is one question now — is there a carrier — because there is one way to
-// reach a cloud. It was two while a token could also be held here, and the token
-// half was the misleading one: a revoked key is still a non-empty string, so it
-// answered "configured" through a revocation and every caller took the
-// configured branch and failed inside it, reporting zeros that read as real data
-// instead of "not connected". See ComputeReachable for the live question.
-func ComputeConfigured() bool { return carrierRegistered() }
+// ComputeConfigured reports whether this process has at least one configured
+// resell cloud backend (via egress carrier or registered platformOwner cloud
+// accounts across AWS, Google Cloud, DigitalOcean, Hetzner), so callers return
+// a clean refusal instead of a cryptic client error.
+func ComputeConfigured() bool {
+	backends, _ := resellBackends()
+	return len(backends) > 0
+}
 
-// ComputeReachable proves the provider credential actually works, by spending one
-// authenticated round trip on it rather than inspecting its length.
+// ComputeReachable proves at least one configured resell cloud credential
+// actually works, by spending one lightweight authenticated round trip per
+// backend rather than checking presence alone.
 //
-// It exists because presence is not reachability. `token != ""` cannot tell a
-// live token from a revoked one, so every caller that gated on ComputeConfigured
-// took the configured branch and failed INSIDE it — reporting zeros that read as
-// real data instead of "not connected". The hourly money sweep is where that is
-// most expensive, so the sweep asks this question before it commits to an hour.
+// Two answers:
 //
-// The two answers a caller must tell apart:
-//
-//	nil   — either the configured cloud account has nothing to ask (no token configured, so
-//	        there are no platform resources at all and an empty answer is the TRUE
-//	        one), or the provider answered. Both mean: proceed.
-//	error — a credential IS configured and did not work. Nothing about the platform
-//	        account can be known this hour.
-//
-// That distinction is the whole point and it is the same one livePools already
-// draws one level down: "there is nothing to ask" and "the answer did not come
-// back" are different facts, and only the second is an error.
-//
-// Account.Get is the cheapest call that proves the credential itself: O(1), no
-// paging, and it is what a revoked token 401s on. The client is built through the
-// one constructor, so this inherits the 30s bound every other DigitalOcean call
-// gets and cannot wedge the caller.
+//	nil   — either no resell cloud is configured (nothing to ask), or at least
+//	        one configured backend answered.
+//	error — one or more backends are configured and NONE of them answered.
 func ComputeReachable(ctx context.Context) error {
-	if !ComputeConfigured() {
+	backends, failed := resellBackends()
+	if len(backends) == 0 {
+		if len(failed) > 0 {
+			return fmt.Errorf("configured cloud accounts unreachable: %s", strings.Join(failed, "; "))
+		}
 		return nil // nothing to ask
 	}
-	client, err := newDigitalOceanClient()
-	if err != nil {
-		return err
+	var errs []string
+	for _, b := range backends {
+		if err := b.Reachable(ctx); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", b.Provider(), err))
+			continue
+		}
+		return nil
 	}
-	if _, _, err := client.Client.Account.Get(ctx); err != nil {
-		return fmt.Errorf("configured cloud account unreachable: %w", err)
-	}
-	return nil
+	return fmt.Errorf("configured cloud account unreachable: %s", strings.Join(errs, "; "))
 }
 
 // ---- Catalog types (resellable) ----
@@ -195,62 +181,45 @@ func sizeInfoFromDO(s godo.Size) SizeInfo {
 const catalogTTL = 24 * time.Hour
 
 type catalogCache struct {
-	mu        sync.RWMutex
-	regions   []RegionInfo
-	sizes     []SizeInfo
-	fetchedAt time.Time
+	mu          sync.RWMutex
+	regions     []RegionInfo
+	sizes       []SizeInfo
+	regionOwner map[string]string
+	sizeOwner   map[string]string
+	fetchedAt   time.Time
 }
 
 var catalog catalogCache
 
+func (c *catalogCache) providerForSize(slug string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.sizeOwner == nil {
+		return ""
+	}
+	return c.sizeOwner[slug]
+}
+
+func (c *catalogCache) providerForRegion(slug string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.regionOwner == nil {
+		return ""
+	}
+	return c.regionOwner[slug]
+}
+
 func (c *catalogCache) refresh() error {
-	client, err := newDigitalOceanClient()
+	backends, _ := resellBackends()
+	regions, sizes, regionOwner, sizeOwner, err := gatherCatalogAcross(context.Background(), backends)
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
-
-	var regions []RegionInfo
-	ropt := &godo.ListOptions{Page: 1, PerPage: 200}
-	for {
-		list, resp, err := client.Client.Regions.List(ctx, ropt)
-		if err != nil {
-			return fmt.Errorf("list DigitalOcean regions: %w", err)
-		}
-		for _, r := range list {
-			regions = append(regions, RegionInfo{
-				Slug:      r.Slug,
-				Name:      r.Name,
-				Available: r.Available,
-				Features:  r.Features,
-				Sizes:     r.Sizes,
-			})
-		}
-		if resp.Links == nil || resp.Links.IsLastPage() {
-			break
-		}
-		ropt.Page++
-	}
-
-	var sizes []SizeInfo
-	sopt := &godo.ListOptions{Page: 1, PerPage: 200}
-	for {
-		list, resp, err := client.Client.Sizes.List(ctx, sopt)
-		if err != nil {
-			return fmt.Errorf("list DigitalOcean sizes: %w", err)
-		}
-		for _, s := range list {
-			sizes = append(sizes, sizeInfoFromDO(s))
-		}
-		if resp.Links == nil || resp.Links.IsLastPage() {
-			break
-		}
-		sopt.Page++
-	}
-
 	c.mu.Lock()
 	c.regions = regions
 	c.sizes = sizes
+	c.regionOwner = regionOwner
+	c.sizeOwner = sizeOwner
 	c.fetchedAt = time.Now()
 	c.mu.Unlock()
 	return nil
@@ -323,45 +292,41 @@ func SizeBySlug(slug string) (*SizeInfo, error) {
 
 // ---- Org-scoped machine operations (configured cloud account) ----
 
-// ListOrgMachines returns the droplets tagged for org — per-org isolation enforced
-// at the DigitalOcean layer via an exact tag query — optionally narrowed to a
-// single project.
-//
-// project scopes the result WITHIN the org: the empty project is the org's default
-// and returns EVERY org machine (today's behavior — a machine launched before the
-// project dimension carries no hanzo-project tag), while a named project returns
-// only the machines carrying that hanzo-project tag. Project is an attribution and
-// view dimension, not a second isolation boundary — org is the tenant boundary, so
-// get/delete stay org-scoped and only listing narrows by project.
+// ListOrgMachines returns every machine tagged for org across all configured
+// resell clouds (DigitalOcean, AWS, Google Cloud, Hetzner), optionally narrowed
+// to a single project. Per-org isolation is enforced at each cloud's tag/label
+// boundary so one tenant can never enumerate another's machines.
 func ListOrgMachines(org, project string) ([]*Machine, error) {
 	if org == "" {
 		return nil, fmt.Errorf("org is required")
 	}
-	client, err := newDigitalOceanClient()
-	if err != nil {
-		return nil, err
+	backends, _ := resellBackends()
+	if len(backends) == 0 {
+		return nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
-	want := ""
-	if project != "" {
-		want = projectTag(project)
-	}
+	ctx := context.Background()
 	var machines []*Machine
-	opt := &godo.ListOptions{Page: 1, PerPage: 200}
-	for {
-		droplets, resp, err := client.Client.Droplets.ListByTag(context.Background(), orgTag(org), opt)
+	var failed []string
+	succeeded := 0
+	for _, b := range backends {
+		list, err := b.ListOrgMachines(ctx, org, project)
 		if err != nil {
-			return nil, fmt.Errorf("list droplets for org %q: %w", org, err)
+			failed = append(failed, fmt.Sprintf("%s: %v", b.Provider(), err))
+			continue
 		}
-		for _, d := range droplets {
-			if want != "" && !dropletHasTag(d, want) {
-				continue // narrow to the requested project
+		succeeded++
+		for _, m := range list {
+			if m.Provider == "" {
+				m.Provider = b.Provider()
 			}
-			machines = append(machines, getMachineFromDroplet(d))
+			machines = append(machines, m)
 		}
-		if resp.Links == nil || resp.Links.IsLastPage() {
-			break
-		}
-		opt.Page++
+	}
+	if succeeded == 0 {
+		return nil, fmt.Errorf("list machines for org %q failed across all clouds: %s", org, strings.Join(failed, "; "))
+	}
+	if len(failed) > 0 {
+		logs.Warning("list machines partial degradation for org %s: %s", org, strings.Join(failed, "; "))
 	}
 	return machines, nil
 }
@@ -771,32 +736,37 @@ func billableDroplet(d godo.Droplet) bool {
 	return dropletHasAnyOrgTag(d)
 }
 
-// ListMeteredMachines returns every droplet in the configured cloud account that
-// billableDroplet admits — the set the recurring hourly meter debits. It
-// lists across ALL orgs (no per-org tag filter): the org is recovered per machine
-// from its own tag, so ONE sweep meters every tenant's running machines.
+// ListMeteredMachines returns every running resell machine carrying a hanzo-org
+// tag (and excluding managed Kubernetes worker nodes) across all configured
+// resell clouds — the set the recurring hourly meter debits.
 func ListMeteredMachines() ([]*Machine, error) {
-	client, err := newDigitalOceanClient()
-	if err != nil {
-		return nil, err
+	backends, _ := resellBackends()
+	if len(backends) == 0 {
+		return nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
+	ctx := context.Background()
 	var machines []*Machine
-	opt := &godo.ListOptions{Page: 1, PerPage: 200}
-	for {
-		droplets, resp, err := client.Client.Droplets.List(context.Background(), opt)
+	var failed []string
+	succeeded := 0
+	for _, b := range backends {
+		list, err := b.ListMeteredMachines(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("list platform droplets: %w", err)
+			failed = append(failed, fmt.Sprintf("%s: %v", b.Provider(), err))
+			continue
 		}
-		for _, d := range droplets {
-			if !billableDroplet(d) {
-				continue
+		succeeded++
+		for _, m := range list {
+			if m.Provider == "" {
+				m.Provider = b.Provider()
 			}
-			machines = append(machines, getMachineFromDroplet(d))
+			machines = append(machines, m)
 		}
-		if resp.Links == nil || resp.Links.IsLastPage() {
-			break
-		}
-		opt.Page++
+	}
+	if succeeded == 0 {
+		return nil, fmt.Errorf("list metered machines failed across all clouds: %s", strings.Join(failed, "; "))
+	}
+	if len(failed) > 0 {
+		logs.Warning("list metered machines partial degradation: %s", strings.Join(failed, "; "))
 	}
 	return machines, nil
 }
@@ -812,66 +782,66 @@ func dropletHasOrgTag(d *godo.Droplet, org string) bool {
 	return dropletHasTag(*d, orgTag(org))
 }
 
-// GetOrgMachine returns a single machine only if it belongs to org; otherwise
-// nil (no cross-tenant leak, even to a valid caller of another org).
+// GetOrgMachine returns a single machine only if it belongs to org across all
+// configured resell clouds; otherwise nil (no cross-tenant leak).
 func GetOrgMachine(org, id string) (*Machine, error) {
 	if org == "" {
 		return nil, fmt.Errorf("org is required")
 	}
-	dropletID, err := strconv.Atoi(id)
-	if err != nil {
-		return nil, fmt.Errorf("invalid machine id: %s", id)
+	backends, _ := resellBackends()
+	if len(backends) == 0 {
+		return nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
-	client, err := newDigitalOceanClient()
-	if err != nil {
-		return nil, err
+	ctx := context.Background()
+	var lastErr error
+	for _, b := range orderBackendsForID(backends, id) {
+		m, err := b.GetOrgMachine(ctx, org, id)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if m != nil {
+			if m.Provider == "" {
+				m.Provider = b.Provider()
+			}
+			return m, nil
+		}
 	}
-	d, _, err := client.Client.Droplets.Get(context.Background(), dropletID)
-	if err != nil {
-		return nil, err
-	}
-	if d == nil || !dropletHasOrgTag(d, org) {
-		return nil, nil
-	}
-	return getMachineFromDroplet(*d), nil
+	return nil, lastErr
 }
 
-// DeleteOrgMachine deletes a machine only after confirming it belongs to org.
+// DeleteOrgMachine deletes a machine only after confirming it belongs to org on
+// the resell cloud that owns it.
 func DeleteOrgMachine(org, id string) error {
-	m, err := GetOrgMachine(org, id)
-	if err != nil {
-		return err
+	if org == "" {
+		return fmt.Errorf("org is required")
 	}
-	if m == nil {
-		return fmt.Errorf("machine %q not found for this org", id)
+	backends, _ := resellBackends()
+	if len(backends) == 0 {
+		return fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
-	client, err := newDigitalOceanClient()
-	if err != nil {
-		return err
+	ctx := context.Background()
+	var lastErr error
+	for _, b := range orderBackendsForID(backends, id) {
+		m, err := b.GetOrgMachine(ctx, org, id)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if m != nil {
+			return b.DeleteOrgMachine(ctx, org, id)
+		}
 	}
-	dropletID, _ := strconv.Atoi(id)
-	if _, err := client.Client.Droplets.Delete(context.Background(), dropletID); err != nil {
-		return fmt.Errorf("delete droplet %s: %w", id, err)
+	if lastErr != nil {
+		return lastErr
 	}
-	// Roll a destroyed event into the analytics datastore (best-effort; never
-	// blocks or fails the delete). m is the ownership-checked machine, so its
-	// size and app/project tags are available.
-	EmitCompute(org, ComputeDestroyed, m, 0)
-	return nil
+	return fmt.Errorf("machine %q not found for this org", id)
 }
 
-// LaunchOrgMachine provisions a droplet in the configured cloud account, tagged so it
-// is owned by org and attributed to project. Both attribution tags are injected
-// here (never trusted from the client body) so the machine is always attributable
-// to the right tenant AND project.
-//
-// org is validated as a clean slug first: it becomes BOTH the hanzo-org
-// attribution tag (read back by the hourly meter) AND the commerce billing key,
-// so a value carrying the meter's "," / ":" separators must never reach the tag.
-// A validated IAM owner claim is already a DNS-label slug, so this only rejects a
-// malformed/forged org — it never breaks a real tenant. project is validated the
-// same way; the EMPTY project is the org's default and writes no hanzo-project tag
-// (backward-compatible with every machine launched before the project dimension).
+// LaunchOrgMachine provisions a machine on the configured resell cloud owning
+// spec.InstanceType (or spec.Region), tagged so it is owned by org and
+// attributed to project. Both attribution tags are injected server-side (never
+// trusted from the client body).
 func LaunchOrgMachine(org, project string, spec *CreateMachineSpec) (*Machine, error) {
 	if !validOrgSlug(org) {
 		return nil, fmt.Errorf("invalid org slug %q", org)
@@ -879,9 +849,13 @@ func LaunchOrgMachine(org, project string, spec *CreateMachineSpec) (*Machine, e
 	if !validProjectSlug(project) {
 		return nil, fmt.Errorf("invalid project slug %q", project)
 	}
-	client, err := newDigitalOceanClient()
-	if err != nil {
-		return nil, err
+	backends, _ := resellBackends()
+	if len(backends) == 0 {
+		return nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
+	}
+	backend := findBackendForLaunch(backends, spec.InstanceType, spec.Region)
+	if backend == nil {
+		return nil, fmt.Errorf("no configured cloud backend for size %q", spec.InstanceType)
 	}
 	if spec.Tags == nil {
 		spec.Tags = map[string]string{}
@@ -890,9 +864,12 @@ func LaunchOrgMachine(org, project string, spec *CreateMachineSpec) (*Machine, e
 	if project != "" {
 		spec.Tags[projectTagKey] = project
 	}
-	machine, err := client.CreateMachine(spec)
+	machine, err := backend.LaunchOrgMachine(context.Background(), org, project, spec)
 	if err != nil {
 		return nil, err
+	}
+	if machine != nil && machine.Provider == "" {
+		machine.Provider = backend.Provider()
 	}
 	// A launched bot is an org member AND a playground node: register it as an
 	// IAM agent-user (surfaces in hanzo.team) and plant it in the org playground

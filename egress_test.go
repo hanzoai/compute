@@ -48,7 +48,7 @@ func (d *stub) listen(t *testing.T) string {
 	_ = l.Close()
 
 	app := zip.New(zip.Config{AppName: "egress"})
-	app.Post("/v1/fetch", func(c *zip.Ctx) error {
+	app.Raw("POST", "/v1/fetch", func(c *zip.Ctx) error {
 		var in spend.Fetch
 		if err := json.Unmarshal(c.Body(), &in); err != nil {
 			return zip.ErrBadRequest("not a fetch")

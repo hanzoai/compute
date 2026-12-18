@@ -72,9 +72,9 @@ func NewMachineClient(c Credential) (MachineClientInterface, error) {
 	case "PVE":
 		res, err = newMachinePveClient(id, secret)
 	case "Google Cloud":
-		res, err = newMachineGcpClient(id, secret, region)
+		res, err = newMachineGcpClient(id, secret, region, directHTTP())
 	case "AWS":
-		res, err = newMachineAwsClient(id, secret, region)
+		res, err = newMachineAwsClient(id, secret, region, directHTTP())
 	case "AWS Lightsail":
 		res, err = newMachineLightsailClient(id, secret, region)
 	default:
