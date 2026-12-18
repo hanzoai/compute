@@ -85,3 +85,23 @@ func NewMachineClient(c Credential) (MachineClientInterface, error) {
 	}
 	return res, nil
 }
+
+// newDirectCloudClient builds a bounded direct cloud client for an ephemeral
+// tenant-owned BYOK credential (resolved per-request from the tenant's own
+// Hanzo KMS scope or Provider row). Platform accounts continue to route through
+// NewMachineClient so the carrier invariant stays strictly enforced.
+func newDirectCloudClient(c Credential) (MachineClientInterface, error) {
+	hc := directHTTP()
+	switch c.Provider {
+	case providerDigitalOcean:
+		return newMachineDigitalOceanClient(c.Secret, c.KeyID, c.Region, hc)
+	case providerHetzner:
+		return newMachineHetznerClient(c.Secret, c.KeyID, c.Region, hc)
+	case providerAWS:
+		return newMachineAwsClient(c.KeyID, c.Secret, c.Region, hc)
+	case providerGCP:
+		return newMachineGcpClient(c.KeyID, c.Secret, c.Region, hc)
+	default:
+		return nil, fmt.Errorf("unsupported BYOK cloud provider: %s", c.Provider)
+	}
+}

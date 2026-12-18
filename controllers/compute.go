@@ -101,11 +101,24 @@ func (c *ApiController) resolveComputeProject(fallback string) string {
 // GetComputeRegions
 // @Title GetComputeRegions
 // @Tag Compute API
-// @Description list DigitalOcean regions (cached)
+// @Description list available cloud regions (platform catalog and/or caller org BYOK clouds from KMS)
 // @Success 200 {object} controllers.Response
 // @router /regions [get]
 func (c *ApiController) GetComputeRegions() {
-	if !service.ComputeConfigured() {
+	org := c.resolveComputeOrg()
+	auth := c.Ctx.Header("Authorization")
+	byokOnly := strings.EqualFold(strings.TrimSpace(c.Ctx.Query("source")), "byok")
+
+	if byokOnly || !service.ComputeConfigured() {
+		if org != "" && service.HasOrgBYOK(context.Background(), org, auth) {
+			regions, err := service.ListOrgRegions(context.Background(), org, auth)
+			if err != nil {
+				c.ResponseError(err.Error())
+				return
+			}
+			c.ResponseOk(regions)
+			return
+		}
 		c.ResponseError(refuseNoCompute)
 		return
 	}
@@ -120,11 +133,24 @@ func (c *ApiController) GetComputeRegions() {
 // GetComputeSizes
 // @Title GetComputeSizes
 // @Tag Compute API
-// @Description list resale-priced sizes (cached)
+// @Description list available compute sizes (platform resale catalog and/or caller org BYOK clouds from KMS)
 // @Success 200 {object} controllers.Response
 // @router /sizes [get]
 func (c *ApiController) GetComputeSizes() {
-	if !service.ComputeConfigured() {
+	org := c.resolveComputeOrg()
+	auth := c.Ctx.Header("Authorization")
+	byokOnly := strings.EqualFold(strings.TrimSpace(c.Ctx.Query("source")), "byok")
+
+	if byokOnly || !service.ComputeConfigured() {
+		if org != "" && service.HasOrgBYOK(context.Background(), org, auth) {
+			sizes, err := service.ListOrgSizes(context.Background(), org, auth)
+			if err != nil {
+				c.ResponseError(err.Error())
+				return
+			}
+			c.ResponseOk(sizes)
+			return
+		}
 		c.ResponseError(refuseNoCompute)
 		return
 	}
@@ -139,11 +165,24 @@ func (c *ApiController) GetComputeSizes() {
 // GetComputeGPUs
 // @Title GetComputeGPUs
 // @Tag Compute API
-// @Description list resale-priced GPU sizes (cached)
+// @Description list available GPU sizes (platform resale catalog and/or caller org BYOK clouds from KMS)
 // @Success 200 {object} controllers.Response
 // @router /gpus [get]
 func (c *ApiController) GetComputeGPUs() {
-	if !service.ComputeConfigured() {
+	org := c.resolveComputeOrg()
+	auth := c.Ctx.Header("Authorization")
+	byokOnly := strings.EqualFold(strings.TrimSpace(c.Ctx.Query("source")), "byok")
+
+	if byokOnly || !service.ComputeConfigured() {
+		if org != "" && service.HasOrgBYOK(context.Background(), org, auth) {
+			gpus, err := service.ListOrgGPUSizes(context.Background(), org, auth)
+			if err != nil {
+				c.ResponseError(err.Error())
+				return
+			}
+			c.ResponseOk(gpus)
+			return
+		}
 		c.ResponseError(refuseNoCompute)
 		return
 	}
@@ -460,7 +499,17 @@ func (c *ApiController) DeleteComputeMachine() {
 		return
 	}
 	id := c.Ctx.Param("id")
-	if err := service.DeleteOrgMachine(org, id); err != nil {
+	auth := c.Ctx.Header("Authorization")
+	if service.ComputeConfigured() {
+		if err := service.DeleteOrgMachine(org, id); err == nil {
+			c.ResponseOk("deleted")
+			return
+		} else if !service.HasOrgBYOK(context.Background(), org, auth) {
+			c.ResponseError(err.Error())
+			return
+		}
+	}
+	if err := service.DeleteOrgBYOKMachine(context.Background(), org, id, auth); err != nil {
 		c.ResponseError(err.Error())
 		return
 	}
@@ -483,6 +532,8 @@ type launchComputeRequest struct {
 	Count   int    `json:"count"`   // >1 launches a batch; 0/1 is a single machine
 	Name    string `json:"name"`    // machine name; batch members are <name>-NNN
 	DryRun  bool   `json:"dryRun"`
+	Byok    bool   `json:"byok"`   // launch directly on the caller org's KMS/Provider BYOK cloud
+	Source  string `json:"source"` // "byok" selects caller org's own cloud accounts
 }
 
 // LaunchQuote is the resale price quote for a size in a region (Hanzo price
@@ -613,14 +664,37 @@ func (c *ApiController) LaunchComputeMachine() {
 		return
 	}
 
-	si, err := service.SizeBySlug(size)
-	if err != nil {
-		c.ResponseError(err.Error())
-		return
+	auth := c.Ctx.Header("Authorization")
+	useBYOK := req.Byok || strings.EqualFold(strings.TrimSpace(req.Source), "byok")
+	if !useBYOK && !service.ComputeConfigured() && service.HasOrgBYOK(context.Background(), org, auth) {
+		useBYOK = true
 	}
-	if si == nil {
-		c.ResponseError("unknown size: " + size)
-		return
+
+	var (
+		si  *service.SizeInfo
+		err error
+	)
+	if useBYOK {
+		si, err = service.OrgSizeBySlug(context.Background(), org, auth, size)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		// Allow launching any provider-native instance type on the tenant's own
+		// cloud account even if it is not in the static default catalog table.
+		if si == nil {
+			si = &service.SizeInfo{Slug: size, Currency: "USD", Available: true}
+		}
+	} else {
+		si, err = service.SizeBySlug(size)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		if si == nil {
+			c.ResponseError("unknown size: " + size)
+			return
+		}
 	}
 
 	quote := LaunchQuote{
@@ -633,7 +707,7 @@ func (c *ApiController) LaunchComputeMachine() {
 		GPU:          si.GPU,
 	}
 
-	// Dry run: prove resale pricing without provisioning or billing.
+	// Dry run: prove pricing without provisioning or billing.
 	if req.DryRun {
 		c.ResponseOk(quote)
 		return
@@ -650,7 +724,7 @@ func (c *ApiController) LaunchComputeMachine() {
 	// One base spec — size, kind and the optional app>project scope set once,
 	// shared by the single and every batch member. SetKind default is machine
 	// (kind=bot bootstraps the @hanzo/bot agent); SetScope injects the resolved
-	// app/project as hanzo-app/hanzo-project tags so the droplet self-describes its
+	// app/project as hanzo-app/hanzo-project tags so the machine self-describes its
 	// org>app>project scope, exactly as org is injected in LaunchOrgMachine. Both
 	// launch surfaces (single + batch) flow through this SAME base, so scope is set
 	// exactly one way.
@@ -661,8 +735,20 @@ func (c *ApiController) LaunchComputeMachine() {
 	service.SetScope(&base, c.resolveComputeApp(req.App), project)
 	name := strings.TrimSpace(req.Name)
 
+	launchOne := func(spec *service.CreateMachineSpec) (*service.Machine, error) {
+		if useBYOK {
+			m, err := service.LaunchOrgBYOKMachine(ctx, org, project, auth, spec)
+			if err != nil {
+				return nil, err
+			}
+			service.EmitCompute(org, service.ComputeLaunched, m, 0)
+			return m, nil
+		}
+		return launchMetered(ctx, org, project, spec, si)
+	}
+
 	// Batch: count>1 launches N members named "<name>-NNN" through the SAME
-	// metered primitive. A per-member failure returns what launched plus the error.
+	// primitive. A per-member failure returns what launched plus the error.
 	if req.Count > 1 {
 		if name == "" {
 			c.ResponseError("name is required to launch a batch")
@@ -673,14 +759,18 @@ func (c *ApiController) LaunchComputeMachine() {
 			spec := base
 			spec.Name = batchMemberName(name, i)
 			spec.DisplayName = spec.Name
-			machine, err := launchMetered(ctx, org, project, &spec, si)
+			machine, err := launchOne(&spec)
 			if err != nil {
 				c.ResponseOk(map[string]any{"machines": machines, "quote": quote, "error": err.Error()})
 				return
 			}
 			machines = append(machines, machine)
 		}
-		c.ResponseOk(map[string]any{"machines": machines, "quote": quote})
+		resp := map[string]any{"machines": machines, "quote": quote}
+		if useBYOK {
+			resp["source"] = "byok"
+		}
+		c.ResponseOk(resp)
 		return
 	}
 
@@ -691,12 +781,16 @@ func (c *ApiController) LaunchComputeMachine() {
 		name = mintMachineName(req.Kind)
 	}
 	spec.Name = name
-	machine, err := launchMetered(ctx, org, project, &spec, si)
+	machine, err := launchOne(&spec)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
 	}
-	c.ResponseOk(map[string]any{"machine": machine, "quote": quote})
+	resp := map[string]any{"machine": machine, "quote": quote}
+	if useBYOK {
+		resp["source"] = "byok"
+	}
+	c.ResponseOk(resp)
 }
 
 // ListComputeKubernetesProviders

@@ -15,9 +15,12 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/hanzoai/compute/object"
+	"github.com/hanzoai/compute/service"
 )
 
 // UpdateMachine replaces one machine.
@@ -52,13 +55,39 @@ func (c *ApiController) UpdateMachine() {
 // @Success 200 {object} controllers.Response The Response object
 // @router /machines/{owner}/{name} [delete]
 func (c *ApiController) DeleteMachine() {
-	var machine object.Machine
-	err := json.Unmarshal(c.Ctx.Body(), &machine)
-	if err != nil {
+	body := strings.TrimSpace(string(c.Ctx.Body()))
+	if body != "" && body != "{}" {
+		var machine object.Machine
+		if err := json.Unmarshal(c.Ctx.Body(), &machine); err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		if machine.Name != "" {
+			c.Data["json"] = wrapActionResponse(object.DeleteMachine(&machine))
+			c.ServeJSON()
+			return
+		}
+	}
+
+	org := c.resolveComputeOrg()
+	name := strings.TrimSpace(c.Ctx.Param("name"))
+	if org == "" || name == "" {
+		c.ResponseError(refuseNoOrg)
+		return
+	}
+	auth := c.Ctx.Header("Authorization")
+	if service.ComputeConfigured() {
+		if err := service.DeleteOrgMachine(org, name); err == nil {
+			c.ResponseOk("deleted")
+			return
+		} else if !service.HasOrgBYOK(context.Background(), org, auth) {
+			c.ResponseError(err.Error())
+			return
+		}
+	}
+	if err := service.DeleteOrgBYOKMachine(context.Background(), org, name, auth); err != nil {
 		c.ResponseError(err.Error())
 		return
 	}
-
-	c.Data["json"] = wrapActionResponse(object.DeleteMachine(&machine))
-	c.ServeJSON()
+	c.ResponseOk("deleted")
 }

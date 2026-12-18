@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/hanzoai/compute/logs"
 )
@@ -125,6 +126,117 @@ func cloudBackends() ([]cloudAccount, []string) {
 		})
 	}
 	return backends, failed
+}
+
+var (
+	orgCredentialsMu sync.RWMutex
+	orgCredentials   func(org string) []Credential
+)
+
+// RegisterOrgCredentials teaches service how to read an organization's own
+// active BYOK Provider rows (the inward seam mirroring RegisterCredentials).
+func RegisterOrgCredentials(f func(org string) []Credential) {
+	orgCredentialsMu.Lock()
+	defer orgCredentialsMu.Unlock()
+	orgCredentials = f
+}
+
+// orgCloudAccounts builds every BYOK cloudAccount available to org by combining:
+//  1. Active Provider rows owned by org (expanding any kms:// refs via authHeader).
+//  2. Cloud credentials stored directly in the org's Hanzo KMS under /compute
+//     or /cloud (discovered via authHeader).
+//
+// Multiple providers, accounts, and regions participate simultaneously.
+func orgCloudAccounts(ctx context.Context, org, authHeader string) ([]cloudAccount, []string) {
+	var raw []Credential
+	seen := map[string]bool{}
+	keyOf := func(c Credential) string {
+		return strings.ToLower(strings.TrimSpace(c.Provider)) + "/" + strings.ToLower(strings.TrimSpace(c.Name))
+	}
+
+	orgCredentialsMu.RLock()
+	f := orgCredentials
+	orgCredentialsMu.RUnlock()
+	if f != nil && org != "" {
+		for _, c := range f(org) {
+			k := keyOf(c)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			raw = append(raw, c)
+		}
+	}
+	for _, c := range discoverKMSCredentials(ctx, authHeader) {
+		k := keyOf(c)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		raw = append(raw, c)
+	}
+
+	var accounts []cloudAccount
+	var failed []string
+	for _, c := range raw {
+		resolved, err := ResolveCredential(ctx, authHeader, c)
+		if err != nil {
+			label := c.Provider
+			if c.Name != "" {
+				label += "/" + c.Name
+			}
+			failed = append(failed, fmt.Sprintf("%s: %v", label, err))
+			continue
+		}
+		mc, err := newDirectCloudClient(resolved)
+		if err != nil {
+			label := resolved.Provider
+			if resolved.Name != "" {
+				label += "/" + resolved.Name
+			}
+			failed = append(failed, fmt.Sprintf("%s: %v", label, err))
+			continue
+		}
+		cl, ok := cloudFor(mc)
+		if !ok {
+			continue
+		}
+		accounts = append(accounts, cloudAccount{
+			Cloud:   cl,
+			account: resolved.Name,
+			region:  strings.TrimSpace(resolved.Region),
+		})
+	}
+	return accounts, failed
+}
+
+// HasOrgBYOK reports whether org has at least one usable BYOK cloud account
+// (from its Hanzo KMS secrets or active Provider rows).
+func HasOrgBYOK(ctx context.Context, org, authHeader string) bool {
+	accounts, _ := orgCloudAccounts(ctx, org, authHeader)
+	return len(accounts) > 0
+}
+
+// OrgCloudStatus probes every BYOK cloud account owned by org (KMS + Provider)
+// and reports per-account health.
+func OrgCloudStatus(ctx context.Context, org, authHeader string) []ProviderStatus {
+	accounts, failed := orgCloudAccounts(ctx, org, authHeader)
+	out := make([]ProviderStatus, 0, len(accounts)+len(failed))
+	for _, msg := range failed {
+		prov, reason, _ := strings.Cut(msg, ": ")
+		p, acct, _ := strings.Cut(prov, "/")
+		out = append(out, ProviderStatus{Provider: p, Account: acct, Reason: reason})
+	}
+	for _, a := range accounts {
+		st := ProviderStatus{Provider: a.Provider(), Account: a.account}
+		if err := a.Reachable(ctx); err != nil {
+			st.Reason = err.Error()
+		} else {
+			st.OK = true
+		}
+		out = append(out, st)
+	}
+	return out
 }
 
 // CloudStatus probes every configured cloud account and returns

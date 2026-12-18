@@ -920,3 +920,220 @@ func LaunchOrgMachine(org, project string, spec *CreateMachineSpec) (*Machine, e
 	}
 	return machine, nil
 }
+
+// ---- Tenant BYOK cloud orchestration (Hanzo KMS + org Provider rows) ----
+
+// ListOrgRegions returns the live regions across org's BYOK cloud accounts
+// (Hanzo KMS secrets under /compute or /cloud, plus org Provider rows).
+func ListOrgRegions(ctx context.Context, org, authHeader string) ([]RegionInfo, error) {
+	accounts, _ := orgCloudAccounts(ctx, org, authHeader)
+	if len(accounts) == 0 {
+		return nil, fmt.Errorf("no BYOK cloud accounts configured for org %q", org)
+	}
+	regions, _, _, _, err := gatherCatalogAcross(ctx, accounts)
+	return regions, err
+}
+
+// ListOrgSizes returns the live machine sizes across org's BYOK cloud accounts.
+// Prices are zeroed because the tenant is billed directly by their own cloud
+// provider (never double-billed at Hanzo resale rates).
+func ListOrgSizes(ctx context.Context, org, authHeader string) ([]SizeInfo, error) {
+	accounts, _ := orgCloudAccounts(ctx, org, authHeader)
+	if len(accounts) == 0 {
+		return nil, fmt.Errorf("no BYOK cloud accounts configured for org %q", org)
+	}
+	_, sizes, _, _, err := gatherCatalogAcross(ctx, accounts)
+	if err != nil {
+		return nil, err
+	}
+	for i := range sizes {
+		sizes[i].PriceHourly = 0
+		sizes[i].PriceMonthly = 0
+	}
+	return sizes, nil
+}
+
+// ListOrgGPUSizes returns only the GPU-backed sizes across org's BYOK cloud accounts.
+func ListOrgGPUSizes(ctx context.Context, org, authHeader string) ([]SizeInfo, error) {
+	sizes, err := ListOrgSizes(ctx, org, authHeader)
+	if err != nil {
+		return nil, err
+	}
+	gpus := make([]SizeInfo, 0, 8)
+	for _, s := range sizes {
+		if s.GPU != nil || strings.HasPrefix(s.Slug, "gpu-") {
+			gpus = append(gpus, s)
+		}
+	}
+	return gpus, nil
+}
+
+// OrgSizeBySlug looks up a size slug across org's BYOK cloud accounts.
+func OrgSizeBySlug(ctx context.Context, org, authHeader, slug string) (*SizeInfo, error) {
+	sizes, err := ListOrgSizes(ctx, org, authHeader)
+	if err != nil {
+		return nil, err
+	}
+	for i := range sizes {
+		if sizes[i].Slug == slug {
+			s := sizes[i]
+			return &s, nil
+		}
+	}
+	return nil, nil
+}
+
+// ListOrgBYOKMachines lists every Hanzo-orchestrated machine belonging to org
+// across all of org's BYOK cloud accounts (KMS + Provider rows).
+func ListOrgBYOKMachines(ctx context.Context, org, project, authHeader string) ([]*Machine, error) {
+	if org == "" {
+		return nil, fmt.Errorf("org is required")
+	}
+	accounts, _ := orgCloudAccounts(ctx, org, authHeader)
+	if len(accounts) == 0 {
+		return nil, nil
+	}
+	var machines []*Machine
+	seen := make(map[string]bool)
+	var failed []string
+	succeeded := 0
+	for _, a := range accounts {
+		list, err := a.ListOrgMachines(ctx, org, project)
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", a.ref(), err))
+			continue
+		}
+		succeeded++
+		for _, m := range list {
+			if m.Provider == "" {
+				m.Provider = a.Provider()
+			}
+			key := m.Provider + "/" + m.Id
+			if m.Id != "" && seen[key] {
+				continue
+			}
+			if m.Id != "" {
+				seen[key] = true
+			}
+			machines = append(machines, m)
+		}
+	}
+	if succeeded == 0 && len(failed) > 0 {
+		return nil, fmt.Errorf("list BYOK machines for org %q failed: %s", org, strings.Join(failed, "; "))
+	}
+	if len(failed) > 0 {
+		logs.Warning("list BYOK machines partial degradation for org %s: %s", org, strings.Join(failed, "; "))
+	}
+	return machines, nil
+}
+
+// GetOrgBYOKMachine fetches one machine from org's BYOK cloud accounts.
+func GetOrgBYOKMachine(ctx context.Context, org, id, authHeader string) (*Machine, error) {
+	if org == "" {
+		return nil, fmt.Errorf("org is required")
+	}
+	accounts, _ := orgCloudAccounts(ctx, org, authHeader)
+	if len(accounts) == 0 {
+		return nil, nil
+	}
+	var lastErr error
+	for _, a := range orderCloudsForID(accounts, id) {
+		m, err := a.GetOrgMachine(ctx, org, id)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if m != nil {
+			if m.Provider == "" {
+				m.Provider = a.Provider()
+			}
+			return m, nil
+		}
+	}
+	return nil, lastErr
+}
+
+// LaunchOrgBYOKMachine provisions a machine directly on org's own BYOK cloud
+// accounts (resolved from Hanzo KMS + org Provider rows), with region-affinity
+// routing and automatic cross-account failover.
+func LaunchOrgBYOKMachine(ctx context.Context, org, project, authHeader string, spec *CreateMachineSpec) (*Machine, error) {
+	if !validOrgSlug(org) {
+		return nil, fmt.Errorf("invalid org slug %q", org)
+	}
+	if !validProjectSlug(project) {
+		return nil, fmt.Errorf("invalid project slug %q", project)
+	}
+	accounts, _ := orgCloudAccounts(ctx, org, authHeader)
+	if len(accounts) == 0 {
+		return nil, fmt.Errorf("no BYOK cloud accounts configured for org %q", org)
+	}
+	candidates := candidateCloudsForLaunch(accounts, spec.InstanceType, spec.Region)
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no BYOK cloud account matches size %q", spec.InstanceType)
+	}
+	if spec.Tags == nil {
+		spec.Tags = map[string]string{}
+	}
+	spec.Tags[orgTagKey] = org
+	if project != "" {
+		spec.Tags[projectTagKey] = project
+	}
+	var (
+		machine *Machine
+		winner  cloudAccount
+		errs    []string
+	)
+	for _, cand := range candidates {
+		m, err := cand.LaunchOrgMachine(ctx, org, project, spec)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", cand.ref(), err))
+			if len(candidates) > 1 {
+				logs.Warning("byok launch failover for org %s: %s failed: %v", org, cand.ref(), err)
+			}
+			continue
+		}
+		machine = m
+		winner = cand
+		break
+	}
+	if machine == nil {
+		if len(errs) == 1 {
+			return nil, fmt.Errorf("%s", errs[0])
+		}
+		return nil, fmt.Errorf("BYOK launch failed across %d accounts: %s", len(errs), strings.Join(errs, "; "))
+	}
+	if machine.Provider == "" {
+		machine.Provider = winner.Provider()
+	}
+	if specIsBot(spec) {
+		registerBotUser(org, spec.Name, spec.DisplayName)
+		registerPlaygroundNode(org, spec.Name)
+	}
+	return machine, nil
+}
+
+// DeleteOrgBYOKMachine terminates a machine owned by org on org's BYOK cloud.
+func DeleteOrgBYOKMachine(ctx context.Context, org, id, authHeader string) error {
+	if org == "" {
+		return fmt.Errorf("org is required")
+	}
+	accounts, _ := orgCloudAccounts(ctx, org, authHeader)
+	if len(accounts) == 0 {
+		return fmt.Errorf("machine %q not found for this org", id)
+	}
+	var lastErr error
+	for _, a := range orderCloudsForID(accounts, id) {
+		m, err := a.GetOrgMachine(ctx, org, id)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if m != nil {
+			return a.DeleteOrgMachine(ctx, org, id)
+		}
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("machine %q not found for this org", id)
+}
