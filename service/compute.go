@@ -70,7 +70,7 @@ func newDigitalOceanClient() (MachineDigitalOceanClient, error) {
 // accounts across AWS, Google Cloud, DigitalOcean, Hetzner), so callers return
 // a clean refusal instead of a cryptic client error.
 func ComputeConfigured() bool {
-	backends, _ := resellBackends()
+	backends, _ := cloudBackends()
 	return len(backends) > 0
 }
 
@@ -84,7 +84,7 @@ func ComputeConfigured() bool {
 //	        one configured backend answered.
 //	error — one or more backends are configured and NONE of them answered.
 func ComputeReachable(ctx context.Context) error {
-	backends, failed := resellBackends()
+	backends, failed := cloudBackends()
 	if len(backends) == 0 {
 		if len(failed) > 0 {
 			return fmt.Errorf("configured cloud accounts unreachable: %s", strings.Join(failed, "; "))
@@ -210,7 +210,7 @@ func (c *catalogCache) providersForRegion(slug string) []string {
 }
 
 func (c *catalogCache) refresh() error {
-	backends, _ := resellBackends()
+	backends, _ := cloudBackends()
 	regions, sizes, regionOwners, sizeOwners, err := gatherCatalogAcross(context.Background(), backends)
 	if err != nil {
 		return err
@@ -300,7 +300,7 @@ func ListOrgMachines(org, project string) ([]*Machine, error) {
 	if org == "" {
 		return nil, fmt.Errorf("org is required")
 	}
-	backends, _ := resellBackends()
+	backends, _ := cloudBackends()
 	if len(backends) == 0 {
 		return nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
@@ -748,7 +748,7 @@ func billableDroplet(d godo.Droplet) bool {
 // tag (and excluding managed Kubernetes worker nodes) across all configured
 // resell clouds — the set the recurring hourly meter debits.
 func ListMeteredMachines() ([]*Machine, error) {
-	backends, _ := resellBackends()
+	backends, _ := cloudBackends()
 	if len(backends) == 0 {
 		return nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
@@ -804,13 +804,13 @@ func GetOrgMachine(org, id string) (*Machine, error) {
 	if org == "" {
 		return nil, fmt.Errorf("org is required")
 	}
-	backends, _ := resellBackends()
+	backends, _ := cloudBackends()
 	if len(backends) == 0 {
 		return nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
 	ctx := context.Background()
 	var lastErr error
-	for _, b := range orderBackendsForID(backends, id) {
+	for _, b := range orderCloudsForID(backends, id) {
 		m, err := b.GetOrgMachine(ctx, org, id)
 		if err != nil {
 			lastErr = err
@@ -832,13 +832,13 @@ func DeleteOrgMachine(org, id string) error {
 	if org == "" {
 		return fmt.Errorf("org is required")
 	}
-	backends, _ := resellBackends()
+	backends, _ := cloudBackends()
 	if len(backends) == 0 {
 		return fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
 	ctx := context.Background()
 	var lastErr error
-	for _, b := range orderBackendsForID(backends, id) {
+	for _, b := range orderCloudsForID(backends, id) {
 		m, err := b.GetOrgMachine(ctx, org, id)
 		if err != nil {
 			lastErr = err
@@ -866,11 +866,11 @@ func LaunchOrgMachine(org, project string, spec *CreateMachineSpec) (*Machine, e
 	if !validProjectSlug(project) {
 		return nil, fmt.Errorf("invalid project slug %q", project)
 	}
-	backends, _ := resellBackends()
+	backends, _ := cloudBackends()
 	if len(backends) == 0 {
 		return nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
-	candidates := candidateBackendsForLaunch(backends, spec.InstanceType, spec.Region)
+	candidates := candidateCloudsForLaunch(backends, spec.InstanceType, spec.Region)
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no configured cloud backend for size %q", spec.InstanceType)
 	}
@@ -884,7 +884,7 @@ func LaunchOrgMachine(org, project string, spec *CreateMachineSpec) (*Machine, e
 	ctx := context.Background()
 	var (
 		machine *Machine
-		winner  resellAccount
+		winner  cloudAccount
 		errs    []string
 	)
 	for _, cand := range candidates {

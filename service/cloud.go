@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// resell.go defines the multi-cloud native resell capability (ResellBackend /
-// ResellCapable) across DigitalOcean, AWS, Google Cloud, and Hetzner.
+// cloud.go defines the multi-cloud compute capability (Cloud /
+// CloudCapable) across DigitalOcean, AWS, Google Cloud, and Hetzner.
 //
 // Same architectural rule as KubernetesCapable (kubernetes.go): a cloud joins
-// the resell surface by implementing ResellCapable on the provider client
+// the resell surface by implementing CloudCapable on the provider client
 // NewMachineClient already builds — never by adding a second registry of cloud
 // names. Wholesale costs and upstream vendor identities never leak onto the
 // public SizeInfo wire payload; HanzoPrice (pricing.go) remains the single
@@ -38,7 +38,7 @@ const (
 	providerHetzner = "Hetzner"
 )
 
-// ResellBackend is the native multi-cloud resell interface implemented by
+// Cloud is the multi-cloud compute interface implemented by
 // platform cloud providers (DigitalOcean, AWS, Google Cloud, Hetzner).
 //
 // Every implementation enforces the same invariants:
@@ -48,7 +48,7 @@ const (
 //     node-pool metering never double-bills a worker VM.
 //   - Canonical "key:value," Machine.Tag encoding so orgFromTag, projectFromTag,
 //     MachineApp, MachineKind, and meterMachines operate identically across clouds.
-type ResellBackend interface {
+type Cloud interface {
 	Provider() string
 	Reachable(ctx context.Context) error
 	ListRegions(ctx context.Context) ([]RegionInfo, error)
@@ -60,44 +60,43 @@ type ResellBackend interface {
 	DeleteOrgMachine(ctx context.Context, org, id string) error
 }
 
-// ResellCapable is a provider client that participates in Hanzo's native resell
-// compute surface (/v1/regions, /v1/sizes, /v1/gpus, /v1/machines, metering).
-type ResellCapable interface {
-	Resell() ResellBackend
+// CloudCapable is a provider client that participates in Hanzo's compute surface (/v1/regions, /v1/sizes, /v1/gpus, /v1/machines, metering).
+type CloudCapable interface {
+	Cloud() Cloud
 }
 
-func resellFor(c MachineClientInterface) (ResellBackend, bool) {
-	r, ok := c.(ResellCapable)
+func cloudFor(c MachineClientInterface) (Cloud, bool) {
+	r, ok := c.(CloudCapable)
 	if !ok {
 		return nil, false
 	}
-	return r.Resell(), true
+	return r.Cloud(), true
 }
 
-// resellAccount pairs a ResellBackend with the account name and default region
+// cloudAccount pairs a Cloud with the account name and default region
 // from its Credential row (mirroring kubernetes.go's account wrapper). Multiple
 // accounts on the same provider (e.g. AWS/us-prod + AWS/eu-gpu + DigitalOcean/a
 // + DigitalOcean/b) participate simultaneously in catalog union, machine
 // discovery, metering, and automatic launch failover.
-type resellAccount struct {
-	ResellBackend
+type cloudAccount struct {
+	Cloud
 	account string
 	region  string
 }
 
-func (a resellAccount) ref() string {
+func (a cloudAccount) ref() string {
 	if a.account == "" {
 		return a.Provider()
 	}
 	return a.Provider() + "/" + a.account
 }
 
-// resellBackends constructs every configured cloud account that implements
-// ResellCapable via the single NewMachineClient factory. A single broken cloud
+// cloudBackends constructs every configured cloud account that implements
+// CloudCapable via the single NewMachineClient factory. A single broken cloud
 // credential is recorded in failed rather than hiding the remaining healthy
 // accounts.
-func resellBackends() ([]resellAccount, []string) {
-	var backends []resellAccount
+func cloudBackends() ([]cloudAccount, []string) {
+	var backends []cloudAccount
 	var failed []string
 	for _, b := range cloudProviders() {
 		mc, err := NewMachineClient(Credential{
@@ -115,24 +114,24 @@ func resellBackends() ([]resellAccount, []string) {
 			failed = append(failed, fmt.Sprintf("%s: %v", label, err))
 			continue
 		}
-		rb, ok := resellFor(mc)
+		rb, ok := cloudFor(mc)
 		if !ok {
 			continue
 		}
-		backends = append(backends, resellAccount{
-			ResellBackend: rb,
-			account:       b.name,
-			region:        strings.TrimSpace(b.region),
+		backends = append(backends, cloudAccount{
+			Cloud:   rb,
+			account: b.name,
+			region:  strings.TrimSpace(b.region),
 		})
 	}
 	return backends, failed
 }
 
-// ResellProviderStatus probes every configured resell cloud account and returns
+// CloudStatus probes every configured cloud account and returns
 // its per-account health (mirroring KubernetesProviderStatus). One degraded
 // account is reported honestly alongside healthy accounts rather than hiding
 // fleet status.
-func ResellProviderStatus(ctx context.Context) []ProviderStatus {
+func CloudStatus(ctx context.Context) []ProviderStatus {
 	var out []ProviderStatus
 	for _, b := range cloudProviders() {
 		st := ProviderStatus{Provider: b.provider, Account: b.name}
@@ -148,7 +147,7 @@ func ResellProviderStatus(ctx context.Context) []ProviderStatus {
 			out = append(out, st)
 			continue
 		}
-		rb, ok := resellFor(mc)
+		rb, ok := cloudFor(mc)
 		if !ok {
 			continue
 		}
@@ -162,12 +161,12 @@ func ResellProviderStatus(ctx context.Context) []ProviderStatus {
 	return out
 }
 
-// sanitizeResellTags builds the unforgeable key->value tag map for any cloud
+// sanitizeTags builds the unforgeable key->value tag map for any cloud
 // backend. It enforces the exact same attribution rules as buildDropletTags:
 // client tags cannot forge or overwrite hanzo-org / hanzo-project, env: tags
 // are excluded from provider resource tags, and separator characters ("," / ":")
 // that could corrupt comma-delimited tag read-back are rejected.
-func sanitizeResellTags(org, project string, spec *CreateMachineSpec) map[string]string {
+func sanitizeTags(org, project string, spec *CreateMachineSpec) map[string]string {
 	out := map[string]string{
 		"managed-by": "hanzo-visor",
 	}
@@ -219,11 +218,11 @@ func formatCanonicalTags(tags map[string]string) string {
 	return b.String()
 }
 
-// candidateBackendsForLaunch orders every eligible resellAccount for launching
+// candidateCloudsForLaunch orders every eligible cloudAccount for launching
 // (slug, region) so launches route to the best-matching provider & region first
 // and automatically fail over across redundant accounts of that provider (e.g.
 // AWS/us-primary -> AWS/us-backup) on quota, capacity, or transient errors.
-func candidateBackendsForLaunch(backends []resellAccount, slug, region string) []resellAccount {
+func candidateCloudsForLaunch(backends []cloudAccount, slug, region string) []cloudAccount {
 	if len(backends) == 0 {
 		return nil
 	}
@@ -257,13 +256,13 @@ func candidateBackendsForLaunch(backends []resellAccount, slug, region string) [
 		}
 	}
 
-	var matched []resellAccount
+	var matched []cloudAccount
 	if len(targetProviders) > 0 {
 		// Preserve target provider order; within each provider put accounts
 		// whose configured default region matches targetRegion first, then
 		// remaining accounts of that provider for cross-account failover.
 		for _, tp := range targetProviders {
-			var exact, others []resellAccount
+			var exact, others []cloudAccount
 			for _, b := range backends {
 				if !strings.EqualFold(b.Provider(), tp) {
 					continue
@@ -285,7 +284,7 @@ func candidateBackendsForLaunch(backends []resellAccount, slug, region string) [
 	// Unpinned fallback (e.g. blank size/region): prefer exact region match,
 	// then DigitalOcean accounts, then every remaining configured account so
 	// every cloud participates in redundancy.
-	var exact, doAccts, rest []resellAccount
+	var exact, doAccts, rest []cloudAccount
 	for _, b := range backends {
 		switch {
 		case targetRegion != "" && strings.EqualFold(b.region, targetRegion):
@@ -302,13 +301,13 @@ func candidateBackendsForLaunch(backends []resellAccount, slug, region string) [
 	return matched
 }
 
-// findBackendForLaunch returns the primary ResellBackend for (slug, region).
-func findBackendForLaunch(backends []resellAccount, slug, region string) ResellBackend {
-	cands := candidateBackendsForLaunch(backends, slug, region)
+// findCloudForLaunch returns the primary Cloud for (slug, region).
+func findCloudForLaunch(backends []cloudAccount, slug, region string) Cloud {
+	cands := candidateCloudsForLaunch(backends, slug, region)
 	if len(cands) == 0 {
 		return nil
 	}
-	return cands[0].ResellBackend
+	return cands[0].Cloud
 }
 
 // inferProviderFromSlug identifies a cloud from unambiguous native slug shapes
@@ -341,10 +340,10 @@ func inferProviderFromSlug(slug string) string {
 	return ""
 }
 
-// orderBackendsForID prioritizes accounts whose native machine ID shape matches
+// orderCloudsForID prioritizes accounts whose native machine ID shape matches
 // id so single-machine GET/DELETE hits the owning cloud accounts first without
 // wasting round trips on other providers.
-func orderBackendsForID(backends []resellAccount, id string) []resellAccount {
+func orderCloudsForID(backends []cloudAccount, id string) []cloudAccount {
 	if len(backends) <= 1 {
 		return backends
 	}
@@ -357,7 +356,7 @@ func orderBackendsForID(backends []resellAccount, id string) []resellAccount {
 	default:
 		preferred = providerGCP
 	}
-	ordered := make([]resellAccount, 0, len(backends))
+	ordered := make([]cloudAccount, 0, len(backends))
 	for _, b := range backends {
 		if b.Provider() == preferred {
 			ordered = append(ordered, b)
@@ -415,11 +414,11 @@ func appendUniqueProvider(list []string, provider string) []string {
 }
 
 // gatherCatalogAcross aggregates regions and resale-priced sizes from every
-// configured resell account across every provider. When multiple accounts serve
+// configured cloud account across every provider. When multiple accounts serve
 // the same region or size slug, their enabled regions/sizes are unioned rather
 // than dropped. One degraded account logs a warning and costs only its own
 // entries; an error is returned only when NO account answered.
-func gatherCatalogAcross(ctx context.Context, backends []resellAccount) (
+func gatherCatalogAcross(ctx context.Context, backends []cloudAccount) (
 	regions []RegionInfo,
 	sizes []SizeInfo,
 	regionOwners map[string][]string,
@@ -427,7 +426,7 @@ func gatherCatalogAcross(ctx context.Context, backends []resellAccount) (
 	err error,
 ) {
 	if len(backends) == 0 {
-		return nil, nil, nil, nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
+		return nil, nil, nil, nil, fmt.Errorf("hanzo compute is not configured: no cloud cloud backend available")
 	}
 	regionOwners = make(map[string][]string)
 	sizeOwners = make(map[string][]string)
