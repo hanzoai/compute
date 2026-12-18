@@ -24,6 +24,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,6 +43,8 @@ const (
 	kmsDefaultEnv = "default"
 	kmsMaxBody    = 2 << 20
 )
+
+var errKMSUnauthorized = errors.New("kms unauthorized")
 
 // SecretMeta is a secret's non-sensitive metadata returned by GET /v1/kms/secrets.
 type SecretMeta struct {
@@ -137,6 +140,9 @@ func (b *httpKMSBroker) List(ctx context.Context, authHeader, subpath string) ([
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, kmsMaxBody))
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden {
 		return nil, nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("kms list %s: status %d: %w", subpath, resp.StatusCode, errKMSUnauthorized)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("kms list %s: status %d", subpath, resp.StatusCode)
@@ -283,34 +289,38 @@ func stripKMSOrgRoot(metaPath string) string {
 
 // inferProviderFromPath derives a cloud provider from a KMS subpath segment
 // such as "/compute/aws", "/compute/aws-eu", "/cloud/gcp-prod",
-// "/compute/digitalocean/primary", or "/compute/hetzner/eu".
+// "/integrations/aws", "/integrations/gcp", "/integrations/digitalocean",
+// or "/integrations/hetzner".
 func inferProviderFromPath(subpath string) string {
 	lower := strings.ToLower(subpath)
 	for _, seg := range strings.Split(lower, "/") {
 		switch {
 		case seg == "aws" || strings.HasPrefix(seg, "aws-") || strings.HasPrefix(seg, "aws_"):
 			return providerAWS
-		case seg == "gcp" || seg == "google" || strings.HasPrefix(seg, "gcp-") || strings.HasPrefix(seg, "gcp_") || strings.HasPrefix(seg, "google-"):
+		case seg == "gcp" || seg == "google" || strings.HasPrefix(seg, "gcp-") || strings.HasPrefix(seg, "gcp_") || strings.HasPrefix(seg, "google-") || strings.HasPrefix(seg, "google_"):
 			return providerGCP
-		case seg == "do" || seg == "digitalocean" || strings.HasPrefix(seg, "do-") || strings.HasPrefix(seg, "digitalocean-"):
+		case seg == "do" || seg == "digitalocean" || strings.HasPrefix(seg, "do-") || strings.HasPrefix(seg, "do_") || strings.HasPrefix(seg, "digitalocean-") || strings.HasPrefix(seg, "digitalocean_"):
 			return providerDigitalOcean
-		case seg == "hetzner" || seg == "hcloud" || strings.HasPrefix(seg, "hetzner-") || strings.HasPrefix(seg, "hcloud-"):
+		case seg == "hetzner" || seg == "hcloud" || strings.HasPrefix(seg, "hetzner-") || strings.HasPrefix(seg, "hetzner_") || strings.HasPrefix(seg, "hcloud-") || strings.HasPrefix(seg, "hcloud_"):
 			return providerHetzner
 		}
 	}
 	return ""
 }
 
-// discoverKMSCredentials scans the caller org's KMS under /compute and /cloud
-// to assemble BYOK cloud credentials (multiple providers, accounts, and regions)
-// without requiring any Provider DB rows.
+// discoverKMSCredentials scans the caller org's KMS under /compute, /cloud, and
+// /integrations to assemble BYOK cloud credentials (multiple providers, accounts,
+// and regions) without requiring any Provider DB rows.
 //
-// Supported secret names (per subpath+env group):
+// Supported secret names (case-insensitive, per subpath+env group):
 //   - AWS:          AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (+ optional AWS_REGION),
 //     or ACCESS_KEY_ID + SECRET_ACCESS_KEY (+ REGION) under an aws* subpath.
-//   - Google Cloud: GCP_CREDENTIALS / GOOGLE_CREDENTIALS / SERVICE_ACCOUNT_JSON (+ optional GCP_ZONE / GCP_REGION).
-//   - DigitalOcean: DIGITALOCEAN_TOKEN / DO_TOKEN (+ optional DIGITALOCEAN_REGION).
-//   - Hetzner:      HETZNER_TOKEN / HCLOUD_TOKEN (+ optional HETZNER_REGION).
+//   - Google Cloud: GCP_CREDENTIALS / GOOGLE_CREDENTIALS / GCP_SERVICE_ACCOUNT_JSON /
+//     GCP_ACCESS_TOKEN / GOOGLE_ACCESS_TOKEN, or SERVICE_ACCOUNT_JSON / CREDENTIALS /
+//     ACCESS_TOKEN under a gcp* subpath (+ optional PROJECT_ID / GCP_PROJECT, ZONE / GCP_ZONE).
+//   - DigitalOcean: DIGITALOCEAN_TOKEN / DO_TOKEN / DIGITALOCEAN_ACCESS_TOKEN,
+//     or ACCESS_TOKEN / API_TOKEN / TOKEN under a do* or digitalocean* subpath.
+//   - Hetzner:      HETZNER_TOKEN / HCLOUD_TOKEN, or API_TOKEN / TOKEN under a hetzner* subpath.
 func discoverKMSCredentials(ctx context.Context, authHeader string) []Credential {
 	if strings.TrimSpace(authHeader) == "" {
 		return nil
@@ -325,10 +335,13 @@ func discoverKMSCredentials(ctx context.Context, authHeader string) []Credential
 		env     string
 	}
 	groups := map[groupKey]map[string]SecretMeta{}
-	for _, root := range []string{"/compute", "/cloud"} {
+	for _, root := range []string{"/compute", "/cloud", "/integrations"} {
 		metas, err := broker.List(ctx, authHeader, root)
 		if err != nil {
 			logs.Warning("kms byok discovery (%s): %v", root, err)
+			if errors.Is(err, errKMSUnauthorized) {
+				return nil
+			}
 			continue
 		}
 		for _, m := range metas {
@@ -376,7 +389,8 @@ func discoverKMSCredentials(ctx context.Context, authHeader string) []Credential
 		base := strings.Trim(gk.subpath, "/")
 		base = strings.TrimPrefix(base, "compute/")
 		base = strings.TrimPrefix(base, "cloud/")
-		if base == "" || base == "compute" || base == "cloud" {
+		base = strings.TrimPrefix(base, "integrations/")
+		if base == "" || base == "compute" || base == "cloud" || base == "integrations" {
 			base = "kms"
 		}
 		if gk.env != "" && gk.env != kmsDefaultEnv {
@@ -384,18 +398,36 @@ func discoverKMSCredentials(ctx context.Context, authHeader string) []Credential
 		}
 		return base
 	}
+	usedNames := map[string]bool{}
+	uniqueAccountName := func(provider string, gk groupKey) string {
+		name := accountName(gk)
+		k := strings.ToLower(provider) + "/" + strings.ToLower(name)
+		if !usedNames[k] {
+			usedNames[k] = true
+			return name
+		}
+		full := strings.Trim(gk.subpath, "/")
+		if gk.env != "" && gk.env != kmsDefaultEnv {
+			full += "@" + gk.env
+		}
+		usedNames[strings.ToLower(provider)+"/"+strings.ToLower(full)] = true
+		return full
+	}
 
 	var creds []Credential
 	for _, gk := range keys {
 		pathHint := inferProviderFromPath(gk.subpath)
-		acct := accountName(gk)
 
 		// AWS
 		awsID := fetch(gk, "AWS_ACCESS_KEY_ID")
 		awsSec := fetch(gk, "AWS_SECRET_ACCESS_KEY")
-		if awsID == "" && awsSec == "" && pathHint == providerAWS {
-			awsID = fetch(gk, "ACCESS_KEY_ID")
-			awsSec = fetch(gk, "SECRET_ACCESS_KEY")
+		if pathHint == providerAWS {
+			if awsID == "" {
+				awsID = fetch(gk, "ACCESS_KEY_ID")
+			}
+			if awsSec == "" {
+				awsSec = fetch(gk, "SECRET_ACCESS_KEY")
+			}
 		}
 		if awsID != "" && awsSec != "" {
 			reg := fetch(gk, "AWS_REGION", "AWS_DEFAULT_REGION", "REGION")
@@ -404,7 +436,7 @@ func discoverKMSCredentials(ctx context.Context, authHeader string) []Credential
 			}
 			creds = append(creds, Credential{
 				Provider: providerAWS,
-				Name:     acct,
+				Name:     uniqueAccountName(providerAWS, gk),
 				KeyID:    awsID,
 				Secret:   awsSec,
 				Region:   reg,
@@ -412,30 +444,35 @@ func discoverKMSCredentials(ctx context.Context, authHeader string) []Credential
 		}
 
 		// Google Cloud
-		gcpJSON := fetch(gk, "GCP_CREDENTIALS", "GOOGLE_CREDENTIALS", "GCP_SERVICE_ACCOUNT_JSON")
-		if gcpJSON == "" && pathHint == providerGCP {
-			gcpJSON = fetch(gk, "SERVICE_ACCOUNT_JSON", "CREDENTIALS", "KEY")
+		gcpSecret := fetch(gk, "GCP_CREDENTIALS", "GOOGLE_CREDENTIALS", "GCP_SERVICE_ACCOUNT_JSON", "GCP_ACCESS_TOKEN", "GOOGLE_ACCESS_TOKEN")
+		if gcpSecret == "" && pathHint == providerGCP {
+			gcpSecret = fetch(gk, "SERVICE_ACCOUNT_JSON", "CREDENTIALS", "ACCESS_TOKEN", "KEY")
 		}
-		if gcpJSON != "" {
+		if gcpSecret != "" {
+			projectID := fetch(gk, "GCP_PROJECT", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT")
+			if projectID == "" && pathHint == providerGCP {
+				projectID = fetch(gk, "PROJECT_ID")
+			}
 			zone := fetch(gk, "GCP_ZONE", "GCP_REGION", "ZONE", "REGION")
 			creds = append(creds, Credential{
 				Provider: providerGCP,
-				Name:     acct,
-				Secret:   gcpJSON,
+				Name:     uniqueAccountName(providerGCP, gk),
+				KeyID:    projectID,
+				Secret:   gcpSecret,
 				Region:   zone,
 			})
 		}
 
 		// DigitalOcean
-		doTok := fetch(gk, "DIGITALOCEAN_TOKEN", "DO_TOKEN", "DIGITALOCEAN_ACCESS_TOKEN")
+		doTok := fetch(gk, "DIGITALOCEAN_TOKEN", "DO_TOKEN", "DIGITALOCEAN_ACCESS_TOKEN", "DO_ACCESS_TOKEN")
 		if doTok == "" && pathHint == providerDigitalOcean {
-			doTok = fetch(gk, "TOKEN", "API_TOKEN")
+			doTok = fetch(gk, "ACCESS_TOKEN", "API_TOKEN", "TOKEN")
 		}
 		if doTok != "" {
 			reg := fetch(gk, "DIGITALOCEAN_REGION", "DO_REGION", "REGION")
 			creds = append(creds, Credential{
 				Provider: providerDigitalOcean,
-				Name:     acct,
+				Name:     uniqueAccountName(providerDigitalOcean, gk),
 				Secret:   doTok,
 				Region:   reg,
 			})
@@ -444,13 +481,13 @@ func discoverKMSCredentials(ctx context.Context, authHeader string) []Credential
 		// Hetzner
 		hzTok := fetch(gk, "HETZNER_TOKEN", "HCLOUD_TOKEN")
 		if hzTok == "" && pathHint == providerHetzner {
-			hzTok = fetch(gk, "TOKEN", "API_TOKEN")
+			hzTok = fetch(gk, "API_TOKEN", "TOKEN")
 		}
 		if hzTok != "" {
 			reg := fetch(gk, "HETZNER_REGION", "HCLOUD_REGION", "REGION")
 			creds = append(creds, Credential{
 				Provider: providerHetzner,
-				Name:     acct,
+				Name:     uniqueAccountName(providerHetzner, gk),
 				Secret:   hzTok,
 				Region:   reg,
 			})

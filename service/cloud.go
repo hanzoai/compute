@@ -143,8 +143,8 @@ func RegisterOrgCredentials(f func(org string) []Credential) {
 
 // orgCloudAccounts builds every BYOK cloudAccount available to org by combining:
 //  1. Active Provider rows owned by org (expanding any kms:// refs via authHeader).
-//  2. Cloud credentials stored directly in the org's Hanzo KMS under /compute
-//     or /cloud (discovered via authHeader).
+//  2. Cloud credentials stored directly in the org's Hanzo KMS under /compute,
+//     /cloud, or /integrations (discovered via authHeader).
 //
 // Multiple providers, accounts, and regions participate simultaneously.
 func orgCloudAccounts(ctx context.Context, org, authHeader string) ([]cloudAccount, []string) {

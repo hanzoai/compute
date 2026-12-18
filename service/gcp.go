@@ -86,29 +86,47 @@ type computeInstanceList struct {
 	Items []computeInstance `json:"items"`
 }
 
-// tokenSource returns an OAuth2 token source over pure HTTP token exchange:
-// the service-account JSON when supplied, else Application Default Credentials
-// (in-cluster workload identity). No gRPC is involved.
-func gcpTokenSource(ctx context.Context, credentialsJSON string) (oauth2.TokenSource, error) {
-	if credentialsJSON != "" {
-		cfg, err := google.JWTConfigFromJSON([]byte(credentialsJSON), computeScope)
+// gcpTokenSource returns an OAuth2 token source over pure HTTP:
+// a service-account JSON key (starts with "{"), a pre-minted OAuth2 bearer
+// access token, or Application Default Credentials when secret is empty.
+// No gRPC is involved.
+func gcpTokenSource(ctx context.Context, secret string) (oauth2.TokenSource, error) {
+	s := strings.TrimSpace(secret)
+	if s == "" {
+		return google.DefaultTokenSource(ctx, computeScope)
+	}
+	if strings.HasPrefix(s, "{") {
+		cfg, err := google.JWTConfigFromJSON([]byte(s), computeScope)
 		if err != nil {
 			return nil, err
 		}
 		return cfg.TokenSource(ctx), nil
 	}
-	return google.DefaultTokenSource(ctx, computeScope)
+	return oauth2.StaticTokenSource(&oauth2.Token{
+		AccessToken: s,
+		TokenType:   "Bearer",
+	}), nil
 }
 
-func newMachineGcpClient(projectID string, credentialsJSON string, zone string, hc *http.Client) (MachineGcpClient, error) {
+func newMachineGcpClient(projectID string, secret string, zone string, hc *http.Client) (MachineGcpClient, error) {
 	if zone == "" {
 		zone = "us-central1-a"
 	}
 	if hc == nil {
 		hc = directHTTP()
 	}
+	projectID = strings.TrimSpace(projectID)
+	s := strings.TrimSpace(secret)
+	if projectID == "" && strings.HasPrefix(s, "{") {
+		var sa struct {
+			ProjectID string `json:"project_id"`
+		}
+		if err := json.Unmarshal([]byte(s), &sa); err == nil {
+			projectID = strings.TrimSpace(sa.ProjectID)
+		}
+	}
 	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, hc)
-	ts, err := gcpTokenSource(ctx, credentialsJSON)
+	ts, err := gcpTokenSource(ctx, s)
 	if err != nil {
 		return MachineGcpClient{}, err
 	}
