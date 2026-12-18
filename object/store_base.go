@@ -26,7 +26,7 @@ import (
 	// hanzoai/base uses, so visor and base share one SQLite engine under
 	// CGO_ENABLED=0.
 	"github.com/hanzoai/orm/relational"
-	"github.com/hanzoai/sqlite"
+	"hanzo.ai/sqlite"
 )
 
 // dsn addresses a per-tenant file with the durability profile hanzoai/base

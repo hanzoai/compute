@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 )
@@ -38,8 +38,8 @@ func machineWire(t *testing.T) *zip.App {
 	h := func(fn func(*ApiController)) zip.Handler {
 		return func(c *zip.Ctx) error { fn(New(c)); return nil }
 	}
-	app.Get("/v1/machines", h((*ApiController).ListMachines))
-	app.Get("/v1/machines/:owner/:name", h((*ApiController).GetMachine))
+	app.Raw("GET", "/v1/machines", h((*ApiController).ListMachines))
+	app.Raw("GET", "/v1/machines/:owner/:name", h((*ApiController).GetMachine))
 	return app
 }
 

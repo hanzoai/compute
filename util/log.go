@@ -15,7 +15,7 @@
 package util
 
 import (
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/logs"
 )

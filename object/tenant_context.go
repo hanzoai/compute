@@ -32,7 +32,7 @@ package object
 import (
 	"strings"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // Tenant-scope keys under which the filter stows each header on the request

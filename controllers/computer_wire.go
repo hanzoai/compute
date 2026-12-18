@@ -18,7 +18,7 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/util"
 )

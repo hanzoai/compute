@@ -19,7 +19,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // A RETIRED ADDRESS ANSWERS 410 AND NAMES ITS SUCCESSOR — unauthenticated, on

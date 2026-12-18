@@ -22,7 +22,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // Addresses visor used to serve, and the resource that replaced each.
@@ -58,9 +58,12 @@ func Retired(path string) bool { _, ok := successor[path]; return ok }
 // filter would refuse it 403 and the notice — the successor, the stamps — would
 // never reach the one client that still needs to read it.
 func registerGone(app *zip.App) {
-	u := zip.Undeclared(app)
+	u := app.Undeclared()
 	for path, to := range successor {
-		u.All(path, notice(to))
+		h := notice(to)
+		for _, m := range []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"} {
+			u.Raw(m, path, h)
+		}
 	}
 }
 

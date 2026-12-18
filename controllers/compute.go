@@ -38,7 +38,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 	"github.com/hanzoai/compute/service"

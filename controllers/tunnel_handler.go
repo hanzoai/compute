@@ -17,7 +17,7 @@ package controllers
 import (
 	"context"
 
-	"github.com/zap-proto/zip/wsx"
+	"zap-proto.io/zip/wsx"
 
 	"github.com/hanzoai/compute/util/guacamole"
 )

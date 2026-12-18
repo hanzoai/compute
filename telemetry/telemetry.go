@@ -34,7 +34,7 @@ import (
 	"strings"
 
 	"github.com/hanzoai/compute/logs"
-	luxtrace "github.com/luxfi/trace"
+	luxtrace "lux.network/trace"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"

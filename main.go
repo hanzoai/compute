@@ -33,7 +33,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 	"hanzo.ai/ha"
 
 	"github.com/hanzoai/compute/conf"

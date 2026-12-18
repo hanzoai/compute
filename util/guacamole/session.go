@@ -17,7 +17,7 @@ package guacamole
 import (
 	"sync"
 
-	"github.com/zap-proto/zip/wsx"
+	"zap-proto.io/zip/wsx"
 )
 
 type Session struct {

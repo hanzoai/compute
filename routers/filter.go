@@ -21,7 +21,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // Static roots. os.DirFS + fs.ValidPath make every read traversal-safe: a

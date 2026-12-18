@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/object"
 )
@@ -42,14 +42,14 @@ func tenantWire(t *testing.T) *zip.App {
 	handler := func(fn func(*ApiController)) zip.Handler {
 		return func(c *zip.Ctx) error { fn(New(c)); return nil }
 	}
-	app.Post("/v1/machines", handler((*ApiController).LaunchComputeMachine))
-	app.Get("/v1/volumes", handler((*ApiController).GetVolumes))
-	app.Post("/v1/volumes", handler((*ApiController).CreateVolume))
-	app.Get("/v1/volumes/:owner/:name", handler((*ApiController).GetVolume))
-	app.Delete("/v1/volumes/:owner/:name", handler((*ApiController).DeleteVolume))
-	app.Put("/v1/volumes/:owner/:name/attachment", handler((*ApiController).AttachVolume))
-	app.Delete("/v1/volumes/:owner/:name/attachment", handler((*ApiController).DetachVolume))
-	app.Put("/v1/volumes/:owner/:name/size", handler((*ApiController).ResizeVolume))
+	app.Raw("POST", "/v1/machines", handler((*ApiController).LaunchComputeMachine))
+	app.Raw("GET", "/v1/volumes", handler((*ApiController).GetVolumes))
+	app.Raw("POST", "/v1/volumes", handler((*ApiController).CreateVolume))
+	app.Raw("GET", "/v1/volumes/:owner/:name", handler((*ApiController).GetVolume))
+	app.Raw("DELETE", "/v1/volumes/:owner/:name", handler((*ApiController).DeleteVolume))
+	app.Raw("PUT", "/v1/volumes/:owner/:name/attachment", handler((*ApiController).AttachVolume))
+	app.Raw("DELETE", "/v1/volumes/:owner/:name/attachment", handler((*ApiController).DetachVolume))
+	app.Raw("PUT", "/v1/volumes/:owner/:name/size", handler((*ApiController).ResizeVolume))
 	return app
 }
 
@@ -80,8 +80,8 @@ func TestComputeOrgComesFromTheTokenNotTheAddress(t *testing.T) {
 	mint := signer(t, "https://test.id")
 	app := zip.New(zip.Config{ReadBufferSize: 16384})
 	echo := func(c *zip.Ctx) error { return c.String(http.StatusOK, New(c).resolveComputeOrg()) }
-	app.Get("/v1/machines", echo)
-	app.Get("/v1/machines/:owner/:name", echo)
+	app.Raw("GET", "/v1/machines", echo)
+	app.Raw("GET", "/v1/machines/:owner/:name", echo)
 
 	if got := get(t, app, "/v1/machines?owner=victimlaunch", mint("attackerlaunch")); got != "attackerlaunch" {
 		t.Errorf("the query's org won: %q", got)

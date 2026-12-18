@@ -15,7 +15,7 @@
 package routers
 
 import (
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 
 	"github.com/hanzoai/compute/controllers"
 )
@@ -25,7 +25,7 @@ import (
 // controller's raw response writer so hanzod's status, Content-Type and body
 // survive byte-for-byte on REST.
 func registerComputer(app *zip.App) {
-	zip.Post(app, "/v1/machines/:owner/:name/computer", controllers.Computer,
+	app.Post("/v1/machines/:owner/:name/computer", controllers.Computer,
 		zip.WithSummary("Forward a computer-use operation to a machine over the Zero Trust fabric"),
 		zip.WithOperationID("machineComputer"),
 		zip.WithTags("Compute"),

@@ -22,7 +22,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // get drives one real request through a fully-routed app and returns the status

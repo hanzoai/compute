@@ -28,10 +28,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/hanzoai/vfs/pkg/backend"
-	_ "github.com/hanzoai/vfs/pkg/backend/file" // register file:// (dev/test)
-	_ "github.com/hanzoai/vfs/pkg/backend/s3"   // register s3:// (Hanzo S3, prod)
-	"github.com/hanzoai/vfs/replica"
+	"hanzo.ai/vfs/pkg/backend"
+	_ "hanzo.ai/vfs/pkg/backend/file" // register file:// (dev/test)
+	_ "hanzo.ai/vfs/pkg/backend/s3"   // register s3:// (Hanzo S3, prod)
+	"hanzo.ai/vfs/replica"
 
 	"github.com/hanzoai/orm/relational"
 )
