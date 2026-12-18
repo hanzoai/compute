@@ -16,7 +16,11 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -218,4 +222,277 @@ func TestOrgBYOK_ZeroResaleMarkupAndCarrierCompatibility(t *testing.T) {
 	if len(other) != 0 {
 		t.Fatalf("cross-tenant BYOK leak: other-org saw %d accounts", len(other))
 	}
+}
+
+func TestHTTPKMSBroker_DiscoverIntegrationsMultiCloudAndCoexistence(t *testing.T) {
+	t.Cleanup(func() {
+		RegisterSecretBroker(nil)
+		RegisterOrgCredentials(nil)
+		RegisterCarrier(nil)
+		RegisterCredentials(nil)
+	})
+
+	var mu sync.Mutex
+	var fetchedUnrelated []string
+
+	kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tenant-integrations-jwt" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/kms/secrets" {
+			switch r.URL.Query().Get("path") {
+			case "/integrations":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"secrets": []SecretMeta{
+						{Name: "access_key_id", Path: "/orgs/acme/integrations/aws", Env: "default"},
+						{Name: "secret_access_key", Path: "/orgs/acme/integrations/aws", Env: "default"},
+						{Name: "region", Path: "/orgs/acme/integrations/aws", Env: "default"},
+						{Name: "access_token", Path: "/orgs/acme/integrations/gcp", Env: "default"},
+						{Name: "project_id", Path: "/orgs/acme/integrations/gcp", Env: "default"},
+						{Name: "zone", Path: "/orgs/acme/integrations/gcp", Env: "default"},
+						{Name: "access_token", Path: "/orgs/acme/integrations/digitalocean", Env: "default"},
+						{Name: "api_token", Path: "/orgs/acme/integrations/hetzner", Env: "default"},
+						// Unrelated non-compute integration must be ignored cleanly.
+						{Name: "access_token", Path: "/orgs/acme/integrations/github", Env: "default"},
+					},
+				})
+			case "/compute":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"secrets": []SecretMeta{
+						{Name: "AWS_ACCESS_KEY_ID", Path: "/orgs/acme/compute/aws-eu", Env: "default"},
+						{Name: "AWS_SECRET_ACCESS_KEY", Path: "/orgs/acme/compute/aws-eu", Env: "default"},
+						{Name: "AWS_REGION", Path: "/orgs/acme/compute/aws-eu", Env: "default"},
+						{Name: "DIGITALOCEAN_TOKEN", Path: "/orgs/acme/compute/do-backup", Env: "default"},
+						// Same basename ("hetzner") across /compute and /integrations must coexist.
+						{Name: "HETZNER_TOKEN", Path: "/orgs/acme/compute/hetzner", Env: "default"},
+					},
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"secrets": []SecretMeta{}})
+			}
+			return
+		}
+
+		key := strings.TrimPrefix(r.URL.Path, "/v1/kms/secrets/") + "@" + r.URL.Query().Get("env")
+		if strings.HasPrefix(key, "integrations/github/") {
+			mu.Lock()
+			fetchedUnrelated = append(fetchedUnrelated, key)
+			mu.Unlock()
+		}
+		values := map[string]string{
+			"integrations/aws/access_key_id@default":         "AKIA-INT-1",
+			"integrations/aws/secret_access_key@default":     "SEC-INT-1",
+			"integrations/aws/region@default":                "us-west-2",
+			"integrations/gcp/access_token@default":          "ya29.int-gcp-oauth-token",
+			"integrations/gcp/project_id@default":            "acme-gcp-prod",
+			"integrations/gcp/zone@default":                  "us-central1-b",
+			"integrations/digitalocean/access_token@default": "dop_v1_oauth_int_token",
+			"integrations/hetzner/api_token@default":         "hz-int-api-token",
+			"compute/aws-eu/AWS_ACCESS_KEY_ID@default":       "AKIA-EU-2",
+			"compute/aws-eu/AWS_SECRET_ACCESS_KEY@default":   "SEC-EU-2",
+			"compute/aws-eu/AWS_REGION@default":              "eu-central-1",
+			"compute/do-backup/DIGITALOCEAN_TOKEN@default":   "do-backup-token",
+			"compute/hetzner/HETZNER_TOKEN@default":          "hz-compute-token",
+		}
+		v, ok := values[key]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"name": r.URL.Path, "env": r.URL.Query().Get("env"), "value": v})
+	}))
+	defer kmsSrv.Close()
+
+	RegisterSecretBroker(&httpKMSBroker{base: kmsSrv.URL, hc: kmsSrv.Client()})
+
+	// Concurrent discovery & account construction exercises race-freedom.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			creds := discoverKMSCredentials(context.Background(), "Bearer tenant-integrations-jwt")
+			if len(creds) != 7 {
+				t.Errorf("want 7 coexisting credentials across /integrations and /compute, got %d", len(creds))
+				return
+			}
+			accounts, failed := orgCloudAccounts(context.Background(), "acme", "Bearer tenant-integrations-jwt")
+			if len(failed) != 0 || len(accounts) != 7 {
+				t.Errorf("want 7 live BYOK accounts with 0 failures, got accounts=%d failed=%v", len(accounts), failed)
+			}
+		}()
+	}
+	wg.Wait()
+
+	creds := discoverKMSCredentials(context.Background(), "Bearer tenant-integrations-jwt")
+	if len(creds) != 7 {
+		t.Fatalf("want 7 discovered credentials, got %d: %+v", len(creds), creds)
+	}
+	byKey := map[string]Credential{}
+	for _, c := range creds {
+		byKey[c.Provider+"/"+c.Name] = c
+	}
+
+	if c := byKey[providerAWS+"/aws"]; c.KeyID != "AKIA-INT-1" || c.Secret != "SEC-INT-1" || c.Region != "us-west-2" {
+		t.Fatalf("unexpected /integrations/aws credential: %+v", c)
+	}
+	if c := byKey[providerAWS+"/aws-eu"]; c.KeyID != "AKIA-EU-2" || c.Secret != "SEC-EU-2" || c.Region != "eu-central-1" {
+		t.Fatalf("unexpected /compute/aws-eu credential: %+v", c)
+	}
+	if c := byKey[providerGCP+"/gcp"]; c.KeyID != "acme-gcp-prod" || c.Secret != "ya29.int-gcp-oauth-token" || c.Region != "us-central1-b" {
+		t.Fatalf("unexpected /integrations/gcp credential: %+v", c)
+	}
+	if c := byKey[providerDigitalOcean+"/digitalocean"]; c.Secret != "dop_v1_oauth_int_token" {
+		t.Fatalf("unexpected /integrations/digitalocean credential: %+v", c)
+	}
+	if c := byKey[providerDigitalOcean+"/do-backup"]; c.Secret != "do-backup-token" {
+		t.Fatalf("unexpected /compute/do-backup credential: %+v", c)
+	}
+	if c := byKey[providerHetzner+"/hetzner"]; c.Secret != "hz-compute-token" {
+		t.Fatalf("unexpected /compute/hetzner credential: %+v", c)
+	}
+	if c := byKey[providerHetzner+"/integrations/hetzner"]; c.Secret != "hz-int-api-token" {
+		t.Fatalf("unexpected coexisting /integrations/hetzner credential: %+v", c)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(fetchedUnrelated) != 0 {
+		t.Fatalf("unrelated non-compute integration secrets must not be fetched, got %v", fetchedUnrelated)
+	}
+}
+
+func TestNewMachineGcpClient_OAuth2AndServiceAccountJSON(t *testing.T) {
+	t.Run("oauth2_bearer_token", func(t *testing.T) {
+		var mu sync.Mutex
+		var gotAuth, gotPath string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gotAuth = r.Header.Get("Authorization")
+			gotPath = r.URL.Path
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"name": "us-west1", "status": "UP"}},
+			})
+		}))
+		defer srv.Close()
+
+		client, err := newMachineGcpClient("oauth-proj-123", "ya29.static-bearer-token", "us-west1-b", srv.Client())
+		if err != nil {
+			t.Fatalf("newMachineGcpClient(oauth2): %v", err)
+		}
+		if client.projectID != "oauth-proj-123" || client.zone != "us-west1-b" {
+			t.Fatalf("unexpected client metadata: project=%q zone=%q", client.projectID, client.zone)
+		}
+		if client.httpClient.Timeout != providerTimeout {
+			t.Fatalf("expected bounded timeout %v, got %v", providerTimeout, client.httpClient.Timeout)
+		}
+		client.baseURL = srv.URL
+
+		if err := client.Cloud().Reachable(context.Background()); err != nil {
+			t.Fatalf("Reachable(oauth2): %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if gotAuth != "Bearer ya29.static-bearer-token" {
+			t.Fatalf("Authorization header = %q, want Bearer token", gotAuth)
+		}
+		if gotPath != "/projects/oauth-proj-123/regions" {
+			t.Fatalf("request path = %q, want /projects/oauth-proj-123/regions", gotPath)
+		}
+	})
+
+	t.Run("service_account_json", func(t *testing.T) {
+		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("generate test rsa key: %v", err)
+		}
+		pemBytes := pem.EncodeToMemory(&pem.Block{
+			Type:  "PRIVATE KEY",
+			Bytes: mustPKCS8(t, priv),
+		})
+
+		var mu sync.Mutex
+		var tokenCalls int
+		var gotAuth, gotPath string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/token" {
+				mu.Lock()
+				tokenCalls++
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "sa-exchanged-token",
+					"token_type":   "Bearer",
+					"expires_in":   3600,
+				})
+				return
+			}
+			mu.Lock()
+			gotAuth = r.Header.Get("Authorization")
+			gotPath = r.URL.Path
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"name": "us-central1", "status": "UP"}},
+			})
+		}))
+		defer srv.Close()
+
+		saBytes, err := json.Marshal(map[string]string{
+			"type":         "service_account",
+			"project_id":   "sa-proj-456",
+			"client_email": "compute@sa-proj-456.iam.gserviceaccount.com",
+			"private_key":  string(pemBytes),
+			"token_uri":    srv.URL + "/token",
+		})
+		if err != nil {
+			t.Fatalf("marshal sa json: %v", err)
+		}
+
+		client, err := newMachineGcpClient("", string(saBytes), "", srv.Client())
+		if err != nil {
+			t.Fatalf("newMachineGcpClient(sa json): %v", err)
+		}
+		if client.projectID != "sa-proj-456" || client.zone != "us-central1-a" {
+			t.Fatalf("unexpected SA client metadata: project=%q zone=%q", client.projectID, client.zone)
+		}
+		client.baseURL = srv.URL
+
+		if err := client.Cloud().Reachable(context.Background()); err != nil {
+			t.Fatalf("Reachable(sa json): %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if tokenCalls != 1 {
+			t.Fatalf("expected 1 JWT token exchange call, got %d", tokenCalls)
+		}
+		if gotAuth != "Bearer sa-exchanged-token" {
+			t.Fatalf("Authorization header = %q, want Bearer sa-exchanged-token", gotAuth)
+		}
+		if gotPath != "/projects/sa-proj-456/regions" {
+			t.Fatalf("request path = %q, want /projects/sa-proj-456/regions", gotPath)
+		}
+	})
+
+	t.Run("malformed_json_rejected", func(t *testing.T) {
+		if _, err := newMachineGcpClient("proj", "{not-valid-sa-json", "us-central1-a", directHTTP()); err == nil {
+			t.Fatal("expected error for malformed service account JSON")
+		}
+	})
+}
+
+func mustPKCS8(t *testing.T, key *rsa.PrivateKey) []byte {
+	t.Helper()
+	b, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal pkcs8: %v", err)
+	}
+	return b
 }
