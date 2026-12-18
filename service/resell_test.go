@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
@@ -139,32 +140,38 @@ func TestGatherCatalogAcross_MultiCloudAndPartialFailure(t *testing.T) {
 		err:      errors.New("401 unauthorized"),
 	}
 
-	regions, sizes, regOwner, sizeOwner, err := gatherCatalogAcross(context.Background(), []ResellBackend{awsB, gcpB, deadB})
+	regions, sizes, regOwner, sizeOwner, err := gatherCatalogAcross(context.Background(), []resellAccount{
+		{ResellBackend: awsB, account: "aws-us"},
+		{ResellBackend: gcpB, account: "gcp-us"},
+		{ResellBackend: deadB, account: "do-down"},
+	})
 	if err != nil {
 		t.Fatalf("partial outage must still return healthy clouds, got error: %v", err)
 	}
 	if len(regions) != 2 || len(sizes) != 2 {
 		t.Fatalf("got %d regions, %d sizes; want 2, 2", len(regions), len(sizes))
 	}
-	if sizeOwner["p5.48xlarge"] != providerAWS || sizeOwner["a3-highgpu-8g"] != providerGCP {
+	if len(sizeOwner["p5.48xlarge"]) != 1 || sizeOwner["p5.48xlarge"][0] != providerAWS ||
+		len(sizeOwner["a3-highgpu-8g"]) != 1 || sizeOwner["a3-highgpu-8g"][0] != providerGCP {
 		t.Fatalf("unexpected sizeOwner map: %+v", sizeOwner)
 	}
-	if regOwner["us-east-1"] != providerAWS || regOwner["us-central1"] != providerGCP {
+	if len(regOwner["us-east-1"]) != 1 || regOwner["us-east-1"][0] != providerAWS ||
+		len(regOwner["us-central1"]) != 1 || regOwner["us-central1"][0] != providerGCP {
 		t.Fatalf("unexpected regOwner map: %+v", regOwner)
 	}
 
 	// All clouds failing MUST error (never silent empty list).
-	if _, _, _, _, err := gatherCatalogAcross(context.Background(), []ResellBackend{deadB}); err == nil {
+	if _, _, _, _, err := gatherCatalogAcross(context.Background(), []resellAccount{{ResellBackend: deadB, account: "do-down"}}); err == nil {
 		t.Fatal("all providers failing must return an error")
 	}
 }
 
 func TestBackendRoutingAndSlugInference(t *testing.T) {
-	backends := []ResellBackend{
-		&fakeResell{provider: providerDigitalOcean},
-		&fakeResell{provider: providerAWS},
-		&fakeResell{provider: providerGCP},
-		&fakeResell{provider: providerHetzner},
+	backends := []resellAccount{
+		{ResellBackend: &fakeResell{provider: providerDigitalOcean}, account: "do-1"},
+		{ResellBackend: &fakeResell{provider: providerAWS}, account: "aws-1"},
+		{ResellBackend: &fakeResell{provider: providerGCP}, account: "gcp-1"},
+		{ResellBackend: &fakeResell{provider: providerHetzner}, account: "hz-1"},
 	}
 	for slug, want := range map[string]string{
 		"p5.48xlarge":     providerAWS,
@@ -226,12 +233,15 @@ func TestSanitizeResellTags_BlocksAttributionSmuggling(t *testing.T) {
 }
 
 func TestAWSResellBackend_EndToEndMockEC2(t *testing.T) {
+	var mu sync.Mutex
 	var sawActions []string
 	var terminatedID string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bodyBytes, _ := io.ReadAll(r.Body)
 		body := string(bodyBytes)
 		w.Header().Set("Content-Type", "text/xml")
+		mu.Lock()
+		defer mu.Unlock()
 		switch {
 		case strings.Contains(body, "Action=DescribeRegions"):
 			sawActions = append(sawActions, "DescribeRegions")
@@ -573,3 +583,307 @@ func TestHetznerResellBackend_EndToEndMockHCloud(t *testing.T) {
 		t.Fatalf("Hetzner DeleteOrgMachine: deleted=%v err=%v", deleted, err)
 	}
 }
+
+func TestGatherCatalogAcross_MultiAccountRegionUnion(t *testing.T) {
+	awsUS := &fakeResell{
+		provider: providerAWS,
+		regions:  []RegionInfo{{Slug: "us-east-1", Name: "US East", Available: true, Sizes: []string{"p5.48xlarge"}}},
+		sizes:    []SizeInfo{{Slug: "p5.48xlarge", Available: true, Regions: []string{"us-east-1"}, PriceHourly: HanzoPrice(55.04, true), Currency: "USD"}},
+	}
+	awsEU := &fakeResell{
+		provider: providerAWS,
+		regions: []RegionInfo{
+			{Slug: "us-east-1", Name: "US East", Available: true, Sizes: []string{"g6e.xlarge"}},
+			{Slug: "eu-central-1", Name: "Frankfurt", Available: true, Sizes: []string{"p5.48xlarge"}},
+		},
+		sizes: []SizeInfo{
+			{Slug: "p5.48xlarge", Available: true, Regions: []string{"eu-central-1"}, PriceHourly: HanzoPrice(55.04, true), Currency: "USD"},
+			{Slug: "g6e.xlarge", Available: true, Regions: []string{"us-east-1", "eu-central-1"}, PriceHourly: HanzoPrice(1.861, true), Currency: "USD"},
+		},
+	}
+
+	regions, sizes, _, _, err := gatherCatalogAcross(context.Background(), []resellAccount{
+		{ResellBackend: awsUS, account: "aws-us", region: "us-east-1"},
+		{ResellBackend: awsEU, account: "aws-eu", region: "eu-central-1"},
+	})
+	if err != nil {
+		t.Fatalf("gatherCatalogAcross: %v", err)
+	}
+	if len(regions) != 2 || len(sizes) != 2 {
+		t.Fatalf("got %d regions, %d sizes; want 2, 2", len(regions), len(sizes))
+	}
+	for _, s := range sizes {
+		if s.Slug == "p5.48xlarge" {
+			if len(s.Regions) != 2 || s.Regions[0] != "eu-central-1" || s.Regions[1] != "us-east-1" {
+				t.Fatalf("multi-account size regions must union, got %v", s.Regions)
+			}
+		}
+	}
+	for _, r := range regions {
+		if r.Slug == "us-east-1" {
+			if len(r.Sizes) != 2 || r.Sizes[0] != "g6e.xlarge" || r.Sizes[1] != "p5.48xlarge" {
+				t.Fatalf("multi-account region sizes must union, got %v", r.Sizes)
+			}
+		}
+	}
+}
+
+func TestCandidateBackendsForLaunch_RegionAffinityAndCrossAccountFailover(t *testing.T) {
+	awsUS := &fakeResell{provider: providerAWS}
+	awsEU := &fakeResell{provider: providerAWS}
+	awsBackup := &fakeResell{provider: providerAWS}
+	gcpUS := &fakeResell{provider: providerGCP}
+
+	accounts := []resellAccount{
+		{ResellBackend: awsUS, account: "aws-us", region: "us-east-1"},
+		{ResellBackend: awsEU, account: "aws-eu", region: "eu-central-1"},
+		{ResellBackend: awsBackup, account: "aws-backup", region: "us-west-2"},
+		{ResellBackend: gcpUS, account: "gcp-us", region: "us-central1"},
+	}
+
+	cands := candidateBackendsForLaunch(accounts, "p5.48xlarge", "eu-central-1")
+	if len(cands) != 3 {
+		t.Fatalf("want all 3 AWS accounts as candidates for failover, got %d", len(cands))
+	}
+	if cands[0].account != "aws-eu" {
+		t.Fatalf("region-matched account must come first: got %q, want aws-eu", cands[0].account)
+	}
+	if cands[1].account != "aws-us" || cands[2].account != "aws-backup" {
+		t.Fatalf("remaining AWS accounts must follow as failover targets, got [%s, %s]", cands[1].account, cands[2].account)
+	}
+}
+
+func TestCloudProviders_MultiAccountCarriedPlatformProviders(t *testing.T) {
+	t.Cleanup(func() { RegisterCarrier(nil); RegisterCredentials(nil) })
+	t.Setenv("PLATFORM_PROVIDERS", "DigitalOcean/primary, DigitalOcean/backup, Hetzner/eu, Hetzner/us")
+	RegisterCarrier(func(Credential) (*http.Client, error) { return directHTTP(), nil })
+	RegisterCredentials(func() []Credential {
+		return []Credential{
+			{Provider: providerAWS, Name: "aws-us", KeyID: "k1", Secret: "s1", Region: "us-east-1"},
+			{Provider: providerAWS, Name: "aws-eu", KeyID: "k2", Secret: "s2", Region: "eu-central-1"},
+			{Provider: providerDigitalOcean, Name: "primary", Secret: "do-dup"}, // deduped against PLATFORM_PROVIDERS
+		}
+	})
+
+	got := cloudProviders()
+	if len(got) != 6 {
+		t.Fatalf("want 6 distinct (provider, account) entries across AWS(2)+DO(2)+Hetzner(2), got %d: %+v", len(got), got)
+	}
+	seen := map[string]bool{}
+	for _, p := range got {
+		seen[p.provider+"/"+p.name] = true
+	}
+	for _, want := range []string{"AWS/aws-us", "AWS/aws-eu", "DigitalOcean/primary", "DigitalOcean/backup", "Hetzner/eu", "Hetzner/us"} {
+		if !seen[want] {
+			t.Fatalf("missing expected account %q in %+v", want, got)
+		}
+	}
+}
+
+func TestAWSResellBackend_MultiRegionListGetDeleteAndPartialOutage(t *testing.T) {
+	var mu sync.Mutex
+	var terminatedRegion string
+	var terminatedID string
+
+	extractSigV4Region := func(auth string) string {
+		// Authorization: AWS4-HMAC-SHA256 Credential=AKIA/20261218/<region>/ec2/aws4_request, ...
+		_, after, ok := strings.Cut(auth, "Credential=")
+		if !ok {
+			return ""
+		}
+		cred, _, _ := strings.Cut(after, ",")
+		parts := strings.Split(cred, "/")
+		if len(parts) >= 3 {
+			return parts[2]
+		}
+		return ""
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		body := string(bodyBytes)
+		region := extractSigV4Region(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "text/xml")
+		switch {
+		case strings.Contains(body, "Action=DescribeRegions"):
+			_, _ = w.Write([]byte(`<DescribeRegionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+				<regionInfo>
+					<item><regionName>us-east-1</regionName></item>
+					<item><regionName>us-west-2</regionName></item>
+					<item><regionName>eu-central-1</regionName></item>
+				</regionInfo>
+			</DescribeRegionsResponse>`))
+		case strings.Contains(body, "Action=DescribeInstances"):
+			switch region {
+			case "eu-central-1":
+				// Simulate one degraded AWS region; healthy regions MUST still succeed.
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`<Response><Errors><Error><Code>ServiceUnavailable</Code></Error></Errors></Response>`))
+			case "us-east-1":
+				if strings.Contains(body, "InstanceId.1=i-0westgpu") {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`<Response><Errors><Error><Code>InvalidInstanceID.NotFound</Code></Error></Errors></Response>`))
+					return
+				}
+				_, _ = w.Write([]byte(`<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+					<reservationSet><item><instancesSet>
+						<item>
+							<instanceId>i-0eastcpu</instanceId>
+							<instanceType>m7i.xlarge</instanceType>
+							<instanceState><name>running</name></instanceState>
+							<placement><availabilityZone>us-east-1a</availabilityZone></placement>
+							<tagSet><item><key>hanzo-org</key><value>acme</value></item></tagSet>
+						</item>
+					</instancesSet></item></reservationSet>
+				</DescribeInstancesResponse>`))
+			case "us-west-2":
+				_, _ = w.Write([]byte(`<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/">
+					<reservationSet><item><instancesSet>
+						<item>
+							<instanceId>i-0westgpu</instanceId>
+							<instanceType>p5.48xlarge</instanceType>
+							<instanceState><name>running</name></instanceState>
+							<placement><availabilityZone>us-west-2b</availabilityZone></placement>
+							<tagSet><item><key>hanzo-org</key><value>acme</value></item></tagSet>
+						</item>
+					</instancesSet></item></reservationSet>
+				</DescribeInstancesResponse>`))
+			}
+		case strings.Contains(body, "Action=TerminateInstances"):
+			mu.Lock()
+			terminatedRegion = region
+			if strings.Contains(body, "i-0westgpu") {
+				terminatedID = "i-0westgpu"
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`<TerminateInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instancesSet/></TerminateInstancesResponse>`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	ec2Client, err := buildEC2Client("AKIA", "SECRET", "us-east-1", srv.Client(), srv.URL)
+	if err != nil {
+		t.Fatalf("buildEC2Client: %v", err)
+	}
+	backend := MachineAwsClient{
+		Client:          ec2Client,
+		region:          "us-east-1",
+		accessKeyID:     "AKIA",
+		accessKeySecret: "SECRET",
+		httpClient:      srv.Client(),
+		endpointURL:     srv.URL,
+	}.Resell()
+
+	ctx := context.Background()
+	list, err := backend.ListOrgMachines(ctx, "acme", "")
+	if err != nil {
+		t.Fatalf("multi-region ListOrgMachines failed despite 2/3 healthy regions: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("want 2 instances across us-east-1 + us-west-2, got %d: %+v", len(list), list)
+	}
+
+	got, err := backend.GetOrgMachine(ctx, "acme", "i-0westgpu")
+	if err != nil || got == nil || got.Region != "us-west-2" {
+		t.Fatalf("multi-region GetOrgMachine(us-west-2) = %+v, err=%v", got, err)
+	}
+
+	if err := backend.DeleteOrgMachine(ctx, "acme", "i-0westgpu"); err != nil {
+		t.Fatalf("multi-region DeleteOrgMachine(us-west-2): %v", err)
+	}
+	mu.Lock()
+	gotReg, gotID := terminatedRegion, terminatedID
+	mu.Unlock()
+	if gotID != "i-0westgpu" || gotReg != "us-west-2" {
+		t.Fatalf("TerminateInstances routed to region=%q id=%q, want region=us-west-2 id=i-0westgpu", gotReg, gotID)
+	}
+}
+
+func TestLaunchOrgMachine_MultiAccountAutomaticFailover(t *testing.T) {
+	t.Cleanup(func() {
+		RegisterCarrier(nil)
+		RegisterCredentials(nil)
+	})
+	t.Setenv("PLATFORM_PROVIDERS", "DigitalOcean/primary,DigitalOcean/backup")
+	RegisterCredentials(nil)
+
+	var mu sync.Mutex
+	var primaryCalls, backupCalls int
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		primaryCalls++
+		mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"id":"service_unavailable","message":"capacity exhausted"}`))
+	}))
+	defer primarySrv.Close()
+
+	backupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		backupCalls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/account") {
+			_, _ = w.Write([]byte(`{"account":{"status":"active"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"droplet":{"id":9001,"name":"failover-box","status":"active","size_slug":"s-2vcpu-4gb","region":{"slug":"nyc3"},"tags":["hanzo-org:acme","managed-by:hanzo-visor"]}}`))
+	}))
+	defer backupSrv.Close()
+
+	// Rewrite requests per carried account to prove real LaunchOrgMachine and
+	// ResellProviderStatus end-to-end across 2 DigitalOcean accounts.
+	RegisterCarrier(func(c Credential) (*http.Client, error) {
+		target := backupSrv.URL
+		if c.Name == "primary" {
+			target = primarySrv.URL
+		}
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				cloned := req.Clone(req.Context())
+				cloned.URL.Scheme = "http"
+				cloned.URL.Host = strings.TrimPrefix(target, "http://")
+				return http.DefaultTransport.RoundTrip(cloned)
+			}),
+		}, nil
+	})
+
+	// ResellProviderStatus reports primary degraded AND backup healthy.
+	statuses := ResellProviderStatus(context.Background())
+	if len(statuses) != 2 {
+		t.Fatalf("want 2 ResellProviderStatus entries, got %d: %+v", len(statuses), statuses)
+	}
+	if statuses[0].Account != "primary" || statuses[0].OK {
+		t.Fatalf("expected primary degraded, got %+v", statuses[0])
+	}
+	if statuses[1].Account != "backup" || !statuses[1].OK {
+		t.Fatalf("expected backup healthy, got %+v", statuses[1])
+	}
+
+	// LaunchOrgMachine tries primary first, fails over to backup, succeeds once.
+	m, err := LaunchOrgMachine("acme", "web", &CreateMachineSpec{
+		Name:         "failover-box",
+		DisplayName:  "failover-box",
+		InstanceType: "s-2vcpu-4gb",
+		Region:       "nyc3",
+	})
+	if err != nil {
+		t.Fatalf("LaunchOrgMachine failover failed: %v", err)
+	}
+	if m == nil || m.Id != "9001" || m.Provider != providerDigitalOcean {
+		t.Fatalf("unexpected failover machine: %+v", m)
+	}
+	mu.Lock()
+	pc, bc := primaryCalls, backupCalls
+	mu.Unlock()
+	if pc < 2 || bc < 2 {
+		t.Fatalf("expected both primary and backup to receive probe+launch calls, got primary=%d backup=%d", pc, bc)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

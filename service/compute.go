@@ -94,7 +94,7 @@ func ComputeReachable(ctx context.Context) error {
 	var errs []string
 	for _, b := range backends {
 		if err := b.Reachable(ctx); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", b.Provider(), err))
+			errs = append(errs, fmt.Sprintf("%s: %v", b.ref(), err))
 			continue
 		}
 		return nil
@@ -181,45 +181,45 @@ func sizeInfoFromDO(s godo.Size) SizeInfo {
 const catalogTTL = 24 * time.Hour
 
 type catalogCache struct {
-	mu          sync.RWMutex
-	regions     []RegionInfo
-	sizes       []SizeInfo
-	regionOwner map[string]string
-	sizeOwner   map[string]string
-	fetchedAt   time.Time
+	mu           sync.RWMutex
+	regions      []RegionInfo
+	sizes        []SizeInfo
+	regionOwners map[string][]string
+	sizeOwners   map[string][]string
+	fetchedAt    time.Time
 }
 
 var catalog catalogCache
 
-func (c *catalogCache) providerForSize(slug string) string {
+func (c *catalogCache) providersForSize(slug string) []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.sizeOwner == nil {
-		return ""
+	if c.sizeOwners == nil {
+		return nil
 	}
-	return c.sizeOwner[slug]
+	return append([]string(nil), c.sizeOwners[slug]...)
 }
 
-func (c *catalogCache) providerForRegion(slug string) string {
+func (c *catalogCache) providersForRegion(slug string) []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.regionOwner == nil {
-		return ""
+	if c.regionOwners == nil {
+		return nil
 	}
-	return c.regionOwner[slug]
+	return append([]string(nil), c.regionOwners[slug]...)
 }
 
 func (c *catalogCache) refresh() error {
 	backends, _ := resellBackends()
-	regions, sizes, regionOwner, sizeOwner, err := gatherCatalogAcross(context.Background(), backends)
+	regions, sizes, regionOwners, sizeOwners, err := gatherCatalogAcross(context.Background(), backends)
 	if err != nil {
 		return err
 	}
 	c.mu.Lock()
 	c.regions = regions
 	c.sizes = sizes
-	c.regionOwner = regionOwner
-	c.sizeOwner = sizeOwner
+	c.regionOwners = regionOwners
+	c.sizeOwners = sizeOwners
 	c.fetchedAt = time.Now()
 	c.mu.Unlock()
 	return nil
@@ -306,18 +306,26 @@ func ListOrgMachines(org, project string) ([]*Machine, error) {
 	}
 	ctx := context.Background()
 	var machines []*Machine
+	seen := make(map[string]bool)
 	var failed []string
 	succeeded := 0
 	for _, b := range backends {
 		list, err := b.ListOrgMachines(ctx, org, project)
 		if err != nil {
-			failed = append(failed, fmt.Sprintf("%s: %v", b.Provider(), err))
+			failed = append(failed, fmt.Sprintf("%s: %v", b.ref(), err))
 			continue
 		}
 		succeeded++
 		for _, m := range list {
 			if m.Provider == "" {
 				m.Provider = b.Provider()
+			}
+			key := m.Provider + "/" + m.Id
+			if m.Id != "" && seen[key] {
+				continue
+			}
+			if m.Id != "" {
+				seen[key] = true
 			}
 			machines = append(machines, m)
 		}
@@ -746,18 +754,26 @@ func ListMeteredMachines() ([]*Machine, error) {
 	}
 	ctx := context.Background()
 	var machines []*Machine
+	seen := make(map[string]bool)
 	var failed []string
 	succeeded := 0
 	for _, b := range backends {
 		list, err := b.ListMeteredMachines(ctx)
 		if err != nil {
-			failed = append(failed, fmt.Sprintf("%s: %v", b.Provider(), err))
+			failed = append(failed, fmt.Sprintf("%s: %v", b.ref(), err))
 			continue
 		}
 		succeeded++
 		for _, m := range list {
 			if m.Provider == "" {
 				m.Provider = b.Provider()
+			}
+			key := m.Provider + "/" + m.Id
+			if m.Id != "" && seen[key] {
+				continue
+			}
+			if m.Id != "" {
+				seen[key] = true
 			}
 			machines = append(machines, m)
 		}
@@ -838,10 +854,11 @@ func DeleteOrgMachine(org, id string) error {
 	return fmt.Errorf("machine %q not found for this org", id)
 }
 
-// LaunchOrgMachine provisions a machine on the configured resell cloud owning
-// spec.InstanceType (or spec.Region), tagged so it is owned by org and
-// attributed to project. Both attribution tags are injected server-side (never
-// trusted from the client body).
+// LaunchOrgMachine provisions a machine on the best-matching configured resell
+// account for spec.InstanceType / spec.Region, automatically failing over
+// across redundant accounts when an account fails due to quota, capacity, or
+// transient outage. Attribution tags (hanzo-org, hanzo-project) are injected
+// server-side (never trusted from the client body).
 func LaunchOrgMachine(org, project string, spec *CreateMachineSpec) (*Machine, error) {
 	if !validOrgSlug(org) {
 		return nil, fmt.Errorf("invalid org slug %q", org)
@@ -853,8 +870,8 @@ func LaunchOrgMachine(org, project string, spec *CreateMachineSpec) (*Machine, e
 	if len(backends) == 0 {
 		return nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
-	backend := findBackendForLaunch(backends, spec.InstanceType, spec.Region)
-	if backend == nil {
+	candidates := candidateBackendsForLaunch(backends, spec.InstanceType, spec.Region)
+	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no configured cloud backend for size %q", spec.InstanceType)
 	}
 	if spec.Tags == nil {
@@ -864,12 +881,33 @@ func LaunchOrgMachine(org, project string, spec *CreateMachineSpec) (*Machine, e
 	if project != "" {
 		spec.Tags[projectTagKey] = project
 	}
-	machine, err := backend.LaunchOrgMachine(context.Background(), org, project, spec)
-	if err != nil {
-		return nil, err
+	ctx := context.Background()
+	var (
+		machine *Machine
+		winner  resellAccount
+		errs    []string
+	)
+	for _, cand := range candidates {
+		m, err := cand.LaunchOrgMachine(ctx, org, project, spec)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", cand.ref(), err))
+			if len(candidates) > 1 {
+				logs.Warning("compute launch failover: %s failed for size=%s region=%s: %v", cand.ref(), spec.InstanceType, spec.Region, err)
+			}
+			continue
+		}
+		machine = m
+		winner = cand
+		break
 	}
-	if machine != nil && machine.Provider == "" {
-		machine.Provider = backend.Provider()
+	if machine == nil {
+		if len(errs) == 1 {
+			return nil, fmt.Errorf("%s", errs[0])
+		}
+		return nil, fmt.Errorf("launch failed across %d cloud accounts: %s", len(errs), strings.Join(errs, "; "))
+	}
+	if machine.Provider == "" {
+		machine.Provider = winner.Provider()
 	}
 	// A launched bot is an org member AND a playground node: register it as an
 	// IAM agent-user (surfaces in hanzo.team) and plant it in the org playground

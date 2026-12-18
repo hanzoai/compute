@@ -28,11 +28,13 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2Types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/hanzoai/compute/logs"
 )
 
 // Resell exposes AWS EC2's native resell backend over the same credentials and
@@ -41,8 +43,15 @@ func (c MachineAwsClient) Resell() ResellBackend {
 	return &awsResellBackend{client: c}
 }
 
+const awsRegionCacheTTL = 10 * time.Minute
+const awsMaxRegionConcurrency = 6
+
 type awsResellBackend struct {
 	client MachineAwsClient
+
+	regionsMu    sync.RWMutex
+	regionsCache []string
+	regionsAt    time.Time
 }
 
 func (b *awsResellBackend) Provider() string { return providerAWS }
@@ -52,6 +61,43 @@ func (b *awsResellBackend) ec2ForRegion(region string) (*ec2.Client, error) {
 		return b.client.Client, nil
 	}
 	return buildEC2Client(b.client.accessKeyID, b.client.accessKeySecret, region, b.client.httpClient, b.client.endpointURL)
+}
+
+// scanRegions returns every enabled region for this AWS account (with the
+// client's default region listed first) so multi-region instances are always
+// visible to list, lookup, metering, and termination. Falls back to the default
+// region when DescribeRegions is unavailable.
+func (b *awsResellBackend) scanRegions(ctx context.Context) []string {
+	b.regionsMu.RLock()
+	if len(b.regionsCache) > 0 && time.Since(b.regionsAt) < awsRegionCacheTTL {
+		out := append([]string(nil), b.regionsCache...)
+		b.regionsMu.RUnlock()
+		return out
+	}
+	b.regionsMu.RUnlock()
+
+	slugs, err := b.enabledRegionSlugs(ctx)
+	if err != nil || len(slugs) == 0 {
+		if b.client.region != "" {
+			return []string{b.client.region}
+		}
+		return []string{"us-east-1"}
+	}
+	ordered := make([]string, 0, len(slugs)+1)
+	if b.client.region != "" {
+		ordered = append(ordered, b.client.region)
+	}
+	for _, s := range slugs {
+		if s == b.client.region {
+			continue
+		}
+		ordered = append(ordered, s)
+	}
+	b.regionsMu.Lock()
+	b.regionsCache = ordered
+	b.regionsAt = time.Now()
+	b.regionsMu.Unlock()
+	return append([]string(nil), ordered...)
 }
 
 func (b *awsResellBackend) Reachable(ctx context.Context) error {
@@ -335,23 +381,31 @@ func (b *awsResellBackend) ListMeteredMachines(ctx context.Context) ([]*Machine,
 	return b.describeMatching(ctx, filters, true)
 }
 
-func (b *awsResellBackend) describeMatching(ctx context.Context, filters []ec2Types.Filter, excludeK8s bool) ([]*Machine, error) {
+func (b *awsResellBackend) describeRegion(ctx context.Context, region string, filters []ec2Types.Filter, excludeK8s bool) ([]*Machine, error) {
+	ec2Client, err := b.ec2ForRegion(region)
+	if err != nil {
+		return nil, fmt.Errorf("create AWS EC2 client for %s: %w", region, err)
+	}
 	var machines []*Machine
 	var nextToken *string
 	for {
-		out, err := b.client.Client.DescribeInstances(ctx, &ec2.DescribeInstancesInput{
+		out, err := ec2Client.DescribeInstances(ctx, &ec2.DescribeInstancesInput{
 			Filters:   filters,
 			NextToken: nextToken,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("describe AWS instances: %w", err)
+			return nil, fmt.Errorf("describe AWS instances in %s: %w", region, err)
 		}
 		for _, res := range out.Reservations {
 			for _, inst := range res.Instances {
 				if excludeK8s && isEKSWorkerInstance(inst) {
 					continue
 				}
-				machines = append(machines, awsResellMachine(inst))
+				m := awsResellMachine(inst)
+				if m.Region == "" {
+					m.Region = region
+				}
+				machines = append(machines, m)
 			}
 		}
 		if out.NextToken == nil || *out.NextToken == "" {
@@ -362,11 +416,68 @@ func (b *awsResellBackend) describeMatching(ctx context.Context, filters []ec2Ty
 	return machines, nil
 }
 
-func (b *awsResellBackend) GetOrgMachine(ctx context.Context, org, id string) (*Machine, error) {
-	if !strings.HasPrefix(id, "i-") {
-		return nil, nil
+func (b *awsResellBackend) describeMatching(ctx context.Context, filters []ec2Types.Filter, excludeK8s bool) ([]*Machine, error) {
+	regions := b.scanRegions(ctx)
+	if len(regions) == 1 {
+		return b.describeRegion(ctx, regions[0], filters, excludeK8s)
 	}
-	out, err := b.client.Client.DescribeInstances(ctx, &ec2.DescribeInstancesInput{
+	type regResult struct {
+		region   string
+		machines []*Machine
+		err      error
+	}
+	results := make([]regResult, len(regions))
+	sem := make(chan struct{}, awsMaxRegionConcurrency)
+	var wg sync.WaitGroup
+	for i, r := range regions {
+		wg.Add(1)
+		go func(idx int, reg string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ms, err := b.describeRegion(ctx, reg, filters, excludeK8s)
+			results[idx] = regResult{region: reg, machines: ms, err: err}
+		}(i, r)
+	}
+	wg.Wait()
+
+	var (
+		all       []*Machine
+		seen      = make(map[string]bool)
+		failed    []string
+		succeeded int
+	)
+	for _, res := range results {
+		if res.err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", res.region, res.err))
+			continue
+		}
+		succeeded++
+		for _, m := range res.machines {
+			if m.Id != "" && seen[m.Id] {
+				continue
+			}
+			if m.Id != "" {
+				seen[m.Id] = true
+			}
+			all = append(all, m)
+		}
+	}
+	if succeeded == 0 {
+		return nil, fmt.Errorf("describe AWS instances failed across all regions: %s", strings.Join(failed, "; "))
+	}
+	if len(failed) > 0 {
+		logs.Warning("AWS multi-region describe partial degradation: %s", strings.Join(failed, "; "))
+	}
+	return all, nil
+}
+
+func (b *awsResellBackend) getOrgMachineInRegion(ctx context.Context, region, org, id string) (*Machine, error) {
+	ec2Client, err := b.ec2ForRegion(region)
+	if err != nil {
+		return nil, err
+	}
+	out, err := ec2Client.DescribeInstances(ctx, &ec2.DescribeInstancesInput{
 		InstanceIds: []string{id},
 	})
 	if err != nil {
@@ -378,6 +489,9 @@ func (b *awsResellBackend) GetOrgMachine(ctx context.Context, org, id string) (*
 	for _, res := range out.Reservations {
 		for _, inst := range res.Instances {
 			m := awsResellMachine(inst)
+			if m.Region == "" {
+				m.Region = region
+			}
 			if orgFromTag(m.Tag) != org {
 				return nil, nil
 			}
@@ -385,6 +499,62 @@ func (b *awsResellBackend) GetOrgMachine(ctx context.Context, org, id string) (*
 		}
 	}
 	return nil, nil
+}
+
+func (b *awsResellBackend) GetOrgMachine(ctx context.Context, org, id string) (*Machine, error) {
+	if !strings.HasPrefix(id, "i-") {
+		return nil, nil
+	}
+	regions := b.scanRegions(ctx)
+	if len(regions) == 0 {
+		return nil, nil
+	}
+	// Fast path: check default region first.
+	m, firstErr := b.getOrgMachineInRegion(ctx, regions[0], org, id)
+	if m != nil {
+		return m, nil
+	}
+	if len(regions) == 1 {
+		return nil, firstErr
+	}
+
+	// Fan out across remaining enabled AWS regions so instances launched outside
+	// the default region are always found.
+	type lookupRes struct {
+		m   *Machine
+		err error
+	}
+	results := make([]lookupRes, len(regions)-1)
+	sem := make(chan struct{}, awsMaxRegionConcurrency)
+	var wg sync.WaitGroup
+	for i, reg := range regions[1:] {
+		wg.Add(1)
+		go func(idx int, r string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			found, err := b.getOrgMachineInRegion(ctx, r, org, id)
+			results[idx] = lookupRes{m: found, err: err}
+		}(i, reg)
+	}
+	wg.Wait()
+
+	lastErr := firstErr
+	anyOK := firstErr == nil
+	for _, res := range results {
+		if res.m != nil {
+			return res.m, nil
+		}
+		if res.err == nil {
+			anyOK = true
+		} else {
+			lastErr = res.err
+		}
+	}
+	if anyOK {
+		return nil, nil
+	}
+	return nil, lastErr
 }
 
 // resolveDefaultAWSAMI finds the latest official Ubuntu 24.04 LTS AMI (or AWS
@@ -494,10 +664,14 @@ func (b *awsResellBackend) DeleteOrgMachine(ctx context.Context, org, id string)
 	if m == nil {
 		return fmt.Errorf("machine %q not found for this org", id)
 	}
-	if _, err := b.client.Client.TerminateInstances(ctx, &ec2.TerminateInstancesInput{
+	ec2Client, err := b.ec2ForRegion(m.Region)
+	if err != nil {
+		return fmt.Errorf("create regional AWS EC2 client for %s: %w", m.Region, err)
+	}
+	if _, err := ec2Client.TerminateInstances(ctx, &ec2.TerminateInstancesInput{
 		InstanceIds: []string{id},
 	}); err != nil {
-		return fmt.Errorf("terminate AWS instance %s: %w", id, err)
+		return fmt.Errorf("terminate AWS instance %s in %s: %w", id, m.Region, err)
 	}
 	EmitCompute(org, ComputeDestroyed, m, 0)
 	return nil

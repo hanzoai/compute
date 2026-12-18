@@ -74,11 +74,30 @@ func resellFor(c MachineClientInterface) (ResellBackend, bool) {
 	return r.Resell(), true
 }
 
+// resellAccount pairs a ResellBackend with the account name and default region
+// from its Credential row (mirroring kubernetes.go's account wrapper). Multiple
+// accounts on the same provider (e.g. AWS/us-prod + AWS/eu-gpu + DigitalOcean/a
+// + DigitalOcean/b) participate simultaneously in catalog union, machine
+// discovery, metering, and automatic launch failover.
+type resellAccount struct {
+	ResellBackend
+	account string
+	region  string
+}
+
+func (a resellAccount) ref() string {
+	if a.account == "" {
+		return a.Provider()
+	}
+	return a.Provider() + "/" + a.account
+}
+
 // resellBackends constructs every configured cloud account that implements
 // ResellCapable via the single NewMachineClient factory. A single broken cloud
-// credential is recorded in failed rather than hiding the remaining healthy clouds.
-func resellBackends() ([]ResellBackend, []string) {
-	var backends []ResellBackend
+// credential is recorded in failed rather than hiding the remaining healthy
+// accounts.
+func resellBackends() ([]resellAccount, []string) {
+	var backends []resellAccount
 	var failed []string
 	for _, b := range cloudProviders() {
 		mc, err := NewMachineClient(Credential{
@@ -89,16 +108,58 @@ func resellBackends() ([]ResellBackend, []string) {
 			Region:   b.region,
 		})
 		if err != nil {
-			failed = append(failed, fmt.Sprintf("%s: %v", b.provider, err))
+			label := b.provider
+			if b.name != "" {
+				label += "/" + b.name
+			}
+			failed = append(failed, fmt.Sprintf("%s: %v", label, err))
 			continue
 		}
 		rb, ok := resellFor(mc)
 		if !ok {
 			continue
 		}
-		backends = append(backends, rb)
+		backends = append(backends, resellAccount{
+			ResellBackend: rb,
+			account:       b.name,
+			region:        strings.TrimSpace(b.region),
+		})
 	}
 	return backends, failed
+}
+
+// ResellProviderStatus probes every configured resell cloud account and returns
+// its per-account health (mirroring KubernetesProviderStatus). One degraded
+// account is reported honestly alongside healthy accounts rather than hiding
+// fleet status.
+func ResellProviderStatus(ctx context.Context) []ProviderStatus {
+	var out []ProviderStatus
+	for _, b := range cloudProviders() {
+		st := ProviderStatus{Provider: b.provider, Account: b.name}
+		mc, err := NewMachineClient(Credential{
+			Provider: b.provider,
+			Name:     b.name,
+			KeyID:    b.keyID,
+			Secret:   b.secret,
+			Region:   b.region,
+		})
+		if err != nil {
+			st.Reason = err.Error()
+			out = append(out, st)
+			continue
+		}
+		rb, ok := resellFor(mc)
+		if !ok {
+			continue
+		}
+		if err := rb.Reachable(ctx); err != nil {
+			st.Reason = err.Error()
+		} else {
+			st.OK = true
+		}
+		out = append(out, st)
+	}
+	return out
 }
 
 // sanitizeResellTags builds the unforgeable key->value tag map for any cloud
@@ -158,46 +219,96 @@ func formatCanonicalTags(tags map[string]string) string {
 	return b.String()
 }
 
-// findBackendForLaunch resolves the ResellBackend that owns the requested size
-// slug (or region if no size was named). Falls back to DigitalOcean (or the
-// first configured backend) when the catalog has not mapped the slug yet.
-func findBackendForLaunch(backends []ResellBackend, slug, region string) ResellBackend {
+// candidateBackendsForLaunch orders every eligible resellAccount for launching
+// (slug, region) so launches route to the best-matching provider & region first
+// and automatically fail over across redundant accounts of that provider (e.g.
+// AWS/us-primary -> AWS/us-backup) on quota, capacity, or transient errors.
+func candidateBackendsForLaunch(backends []resellAccount, slug, region string) []resellAccount {
 	if len(backends) == 0 {
 		return nil
 	}
+	targetRegion := strings.TrimSpace(region)
+
+	// Determine the ordered list of target providers that serve this size/region.
+	var targetProviders []string
+	addProvider := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		for _, existing := range targetProviders {
+			if strings.EqualFold(existing, p) {
+				return
+			}
+		}
+		targetProviders = append(targetProviders, p)
+	}
 	if slug != "" {
-		if provider := catalog.providerForSize(slug); provider != "" {
-			for _, b := range backends {
-				if strings.EqualFold(b.Provider(), provider) {
-					return b
-				}
-			}
+		for _, p := range catalog.providersForSize(slug) {
+			addProvider(p)
 		}
-		// Heuristic fallback by unambiguous vendor slug shape when catalog was
-		// seeded externally or before refresh.
 		if hint := inferProviderFromSlug(slug); hint != "" {
-			for _, b := range backends {
-				if strings.EqualFold(b.Provider(), hint) {
-					return b
-				}
-			}
+			addProvider(hint)
 		}
 	}
-	if region != "" {
-		if provider := catalog.providerForRegion(region); provider != "" {
-			for _, b := range backends {
-				if strings.EqualFold(b.Provider(), provider) {
-					return b
-				}
-			}
+	if targetRegion != "" {
+		for _, p := range catalog.providersForRegion(targetRegion) {
+			addProvider(p)
 		}
 	}
+
+	var matched []resellAccount
+	if len(targetProviders) > 0 {
+		// Preserve target provider order; within each provider put accounts
+		// whose configured default region matches targetRegion first, then
+		// remaining accounts of that provider for cross-account failover.
+		for _, tp := range targetProviders {
+			var exact, others []resellAccount
+			for _, b := range backends {
+				if !strings.EqualFold(b.Provider(), tp) {
+					continue
+				}
+				if targetRegion != "" && strings.EqualFold(b.region, targetRegion) {
+					exact = append(exact, b)
+				} else {
+					others = append(others, b)
+				}
+			}
+			matched = append(matched, exact...)
+			matched = append(matched, others...)
+		}
+		if len(matched) > 0 {
+			return matched
+		}
+	}
+
+	// Unpinned fallback (e.g. blank size/region): prefer exact region match,
+	// then DigitalOcean accounts, then every remaining configured account so
+	// every cloud participates in redundancy.
+	var exact, doAccts, rest []resellAccount
 	for _, b := range backends {
-		if b.Provider() == providerDigitalOcean {
-			return b
+		switch {
+		case targetRegion != "" && strings.EqualFold(b.region, targetRegion):
+			exact = append(exact, b)
+		case b.Provider() == providerDigitalOcean:
+			doAccts = append(doAccts, b)
+		default:
+			rest = append(rest, b)
 		}
 	}
-	return backends[0]
+	matched = append(matched, exact...)
+	matched = append(matched, doAccts...)
+	matched = append(matched, rest...)
+	return matched
+}
+
+// findBackendForLaunch returns the primary ResellBackend for (slug, region).
+func findBackendForLaunch(backends []resellAccount, slug, region string) ResellBackend {
+	cands := candidateBackendsForLaunch(backends, slug, region)
+	if len(cands) == 0 {
+		return nil
+	}
+	return cands[0].ResellBackend
 }
 
 // inferProviderFromSlug identifies a cloud from unambiguous native slug shapes
@@ -230,10 +341,10 @@ func inferProviderFromSlug(slug string) string {
 	return ""
 }
 
-// orderBackendsForID prioritizes backends whose native machine ID shape matches
-// id so single-machine GET/DELETE hits the owning cloud first without wasting
-// round trips on other providers.
-func orderBackendsForID(backends []ResellBackend, id string) []ResellBackend {
+// orderBackendsForID prioritizes accounts whose native machine ID shape matches
+// id so single-machine GET/DELETE hits the owning cloud accounts first without
+// wasting round trips on other providers.
+func orderBackendsForID(backends []resellAccount, id string) []resellAccount {
 	if len(backends) <= 1 {
 		return backends
 	}
@@ -246,7 +357,7 @@ func orderBackendsForID(backends []ResellBackend, id string) []ResellBackend {
 	default:
 		preferred = providerGCP
 	}
-	ordered := make([]ResellBackend, 0, len(backends))
+	ordered := make([]resellAccount, 0, len(backends))
 	for _, b := range backends {
 		if b.Provider() == preferred {
 			ordered = append(ordered, b)
@@ -272,52 +383,90 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+func mergeSortedUnique(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, v := range a {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for _, v := range b {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func appendUniqueProvider(list []string, provider string) []string {
+	for _, existing := range list {
+		if strings.EqualFold(existing, provider) {
+			return list
+		}
+	}
+	return append(list, provider)
+}
+
 // gatherCatalogAcross aggregates regions and resale-priced sizes from every
-// configured resell backend. One degraded cloud logs a warning and costs only
-// its own entries; an error is returned only when NO backend answered.
-func gatherCatalogAcross(ctx context.Context, backends []ResellBackend) (
+// configured resell account across every provider. When multiple accounts serve
+// the same region or size slug, their enabled regions/sizes are unioned rather
+// than dropped. One degraded account logs a warning and costs only its own
+// entries; an error is returned only when NO account answered.
+func gatherCatalogAcross(ctx context.Context, backends []resellAccount) (
 	regions []RegionInfo,
 	sizes []SizeInfo,
-	regionOwner map[string]string,
-	sizeOwner map[string]string,
+	regionOwners map[string][]string,
+	sizeOwners map[string][]string,
 	err error,
 ) {
 	if len(backends) == 0 {
 		return nil, nil, nil, nil, fmt.Errorf("hanzo compute is not configured: no cloud resell backend available")
 	}
-	regionOwner = make(map[string]string)
-	sizeOwner = make(map[string]string)
-	seenRegion := make(map[string]bool)
-	seenSize := make(map[string]bool)
+	regionOwners = make(map[string][]string)
+	sizeOwners = make(map[string][]string)
+	regionIdx := make(map[string]int)
+	sizeIdx := make(map[string]int)
 
 	var failed []string
 	succeeded := 0
 	for _, b := range backends {
 		rList, rErr := b.ListRegions(ctx)
 		if rErr != nil {
-			failed = append(failed, fmt.Sprintf("%s regions: %v", b.Provider(), rErr))
+			failed = append(failed, fmt.Sprintf("%s regions: %v", b.ref(), rErr))
 			continue
 		}
 		sList, sErr := b.ListSizes(ctx)
 		if sErr != nil {
-			failed = append(failed, fmt.Sprintf("%s sizes: %v", b.Provider(), sErr))
+			failed = append(failed, fmt.Sprintf("%s sizes: %v", b.ref(), sErr))
 			continue
 		}
 		succeeded++
 		for _, r := range rList {
-			if seenRegion[r.Slug] {
+			regionOwners[r.Slug] = appendUniqueProvider(regionOwners[r.Slug], b.Provider())
+			if idx, ok := regionIdx[r.Slug]; ok {
+				regions[idx].Available = regions[idx].Available || r.Available
+				regions[idx].Sizes = mergeSortedUnique(regions[idx].Sizes, r.Sizes)
+				regions[idx].Features = mergeSortedUnique(regions[idx].Features, r.Features)
 				continue
 			}
-			seenRegion[r.Slug] = true
-			regionOwner[r.Slug] = b.Provider()
+			regionIdx[r.Slug] = len(regions)
 			regions = append(regions, r)
 		}
 		for _, s := range sList {
-			if seenSize[s.Slug] {
+			sizeOwners[s.Slug] = appendUniqueProvider(sizeOwners[s.Slug], b.Provider())
+			if idx, ok := sizeIdx[s.Slug]; ok {
+				sizes[idx].Available = sizes[idx].Available || s.Available
+				sizes[idx].Regions = mergeSortedUnique(sizes[idx].Regions, s.Regions)
 				continue
 			}
-			seenSize[s.Slug] = true
-			sizeOwner[s.Slug] = b.Provider()
+			sizeIdx[s.Slug] = len(sizes)
 			sizes = append(sizes, s)
 		}
 	}
@@ -325,7 +474,7 @@ func gatherCatalogAcross(ctx context.Context, backends []ResellBackend) (
 		return nil, nil, nil, nil, fmt.Errorf("all compute providers failed catalog refresh: %s", strings.Join(failed, "; "))
 	}
 	if len(failed) > 0 {
-		logs.Warning("compute catalog partial refresh (degraded clouds): %s", strings.Join(failed, "; "))
+		logs.Warning("compute catalog partial refresh (degraded accounts): %s", strings.Join(failed, "; "))
 	}
-	return regions, sizes, regionOwner, sizeOwner, nil
+	return regions, sizes, regionOwners, sizeOwners, nil
 }
