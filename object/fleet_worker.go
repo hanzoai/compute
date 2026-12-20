@@ -15,8 +15,8 @@
 package object
 
 import (
-	"github.com/hanzoai/orm/relational/schemas"
 	"github.com/hanzoai/compute/util"
+	"github.com/hanzoai/orm/relational/schemas"
 )
 
 // Fleet worker kinds — the BILLING LINEAGE of a connected compute source, resolved

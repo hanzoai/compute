@@ -17,8 +17,8 @@ package object
 import (
 	"fmt"
 
-	"github.com/hanzoai/orm/relational/schemas"
 	"github.com/hanzoai/compute/util"
+	"github.com/hanzoai/orm/relational/schemas"
 )
 
 type Service struct {

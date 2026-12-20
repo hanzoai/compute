@@ -18,9 +18,9 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/hanzoai/orm/relational/schemas"
 	"github.com/hanzoai/compute/service"
 	"github.com/hanzoai/compute/util"
+	"github.com/hanzoai/orm/relational/schemas"
 )
 
 type Provider struct {

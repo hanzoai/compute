@@ -34,12 +34,12 @@ import (
 	"strings"
 
 	"github.com/hanzoai/compute/logs"
-	luxtrace "lux.network/trace"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
+	luxtrace "lux.network/trace"
 )
 
 // defaultServiceName is the OTel service.name for this process unless overridden

@@ -55,8 +55,8 @@ import (
 	"sync"
 	"time"
 
-	"hanzo.ai/ha"
 	"github.com/hanzoai/compute/logs"
+	"hanzo.ai/ha"
 )
 
 // coordKey is the single coordination resource every replica elects an owner for:
