@@ -22,12 +22,20 @@ package object
 // election primitive already does the HRW election; no code here changes.
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	hs3 "github.com/hanzos3/go"
+	"github.com/hanzos3/go/pkg/credentials"
+	"hanzo.ai/fabric"
 	"hanzo.ai/vfs/pkg/backend"
 	_ "hanzo.ai/vfs/pkg/backend/file" // register file:// (dev/test)
 	_ "hanzo.ai/vfs/pkg/backend/s3"   // register s3:// (Hanzo S3, prod)
@@ -52,23 +60,127 @@ type replicator struct {
 // A misconfigured/unreachable object store degrades to local-only with a logged
 // warning, exactly as if REPLICA_STORE were unset. It never returns an error.
 func newReplicator(root string) *replicator {
-	url := os.Getenv("REPLICA_STORE")
-	if url == "" {
+	rawURL := os.Getenv("REPLICA_STORE")
+	if rawURL == "" {
 		return nil
 	}
-	be, err := backend.Open(context.Background(), url)
+	store, err := openReplicaStore(context.Background(), rawURL)
 	if err != nil {
 		log.Printf("visor: REPLICA_STORE set but object store unavailable (%v); running local-only (no HA durability)", err)
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &replicator{
-		store:   replica.NewBackendStore(be),
+		store:   store,
 		root:    root,
 		pushDur: 15 * time.Second,
 		ctx:     ctx,
 		cancel:  cancel,
 	}
+}
+
+// openReplicaStore opens REPLICA_STORE. When an s3:// store names a Zero Trust
+// endpoint (e.g. ?endpoint=zt://s3-http or ?endpoint=http://s3-http.zt:9005),
+// it constructs the Hanzo S3 client directly over hanzo.ai/fabric.HTTPTransport
+// so every snapshot pull/push traverses the fabric with zero CoreDNS lookup.
+func openReplicaStore(ctx context.Context, rawURL string) (replica.Store, error) {
+	if store, ok, err := tryOpenFabricS3Store(rawURL); ok {
+		return store, err
+	}
+	be, err := backend.Open(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	return replica.NewBackendStore(be), nil
+}
+
+type fabricS3Store struct {
+	client *hs3.Client
+	bucket string
+	prefix string
+}
+
+func tryOpenFabricS3Store(rawURL string) (replica.Store, bool, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "s3") {
+		return nil, false, nil
+	}
+	q := u.Query()
+	rawEP := strings.TrimSpace(q.Get("endpoint"))
+	if rawEP == "" {
+		rawEP = strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL"))
+	}
+	normEP, _, isZT := fabric.NormalizeURL(rawEP, "http", "9005")
+	if !isZT {
+		return nil, false, nil
+	}
+	if u.Host == "" {
+		return nil, true, fmt.Errorf("fabric s3 store: missing bucket in %q", rawURL)
+	}
+	epURL, err := url.Parse(normEP)
+	if err != nil || epURL.Host == "" {
+		return nil, true, fmt.Errorf("fabric s3 store: invalid endpoint %q", rawEP)
+	}
+	secure := strings.EqualFold(epURL.Scheme, "https") && q.Get("insecure") == ""
+	cli, err := hs3.New(epURL.Host, &hs3.Options{
+		Creds: credentials.NewChainCredentials([]credentials.Provider{
+			&credentials.EnvAWS{},
+			&credentials.EnvMinio{},
+			&credentials.IAM{},
+		}),
+		Secure:       secure,
+		Region:       q.Get("region"),
+		BucketLookup: hs3.BucketLookupPath,
+		Transport:    fabric.HTTPTransport(nil),
+	})
+	if err != nil {
+		return nil, true, fmt.Errorf("fabric s3 store: %w", err)
+	}
+	return &fabricS3Store{
+		client: cli,
+		bucket: u.Host,
+		prefix: strings.Trim(u.Path, "/"),
+	}, true, nil
+}
+
+func (s *fabricS3Store) key(k string) string {
+	k = strings.TrimPrefix(k, "/")
+	if s.prefix == "" {
+		return k
+	}
+	return s.prefix + "/" + k
+}
+
+func (s *fabricS3Store) Put(ctx context.Context, key string, data []byte) error {
+	_, err := s.client.PutObject(ctx, s.bucket, s.key(key), bytes.NewReader(data), int64(len(data)), hs3.PutObjectOptions{
+		ContentType: "application/octet-stream",
+	})
+	return err
+}
+
+func (s *fabricS3Store) Get(ctx context.Context, key string) ([]byte, string, error) {
+	obj, err := s.client.GetObject(ctx, s.bucket, s.key(key), hs3.GetObjectOptions{})
+	if err != nil {
+		return nil, "", err
+	}
+	defer obj.Close()
+	info, err := obj.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	data, err := io.ReadAll(obj)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, info.ETag, nil
+}
+
+func (s *fabricS3Store) Version(ctx context.Context, key string) (string, error) {
+	info, err := s.client.StatObject(ctx, s.bucket, s.key(key), hs3.StatObjectOptions{})
+	if err != nil {
+		return "", err
+	}
+	return info.ETag, nil
 }
 
 // hydrate pulls owner's last snapshot from the object store into its local file

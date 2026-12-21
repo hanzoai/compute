@@ -18,6 +18,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"hanzo.ai/fabric"
 )
 
 // providerTimeout bounds every call visor makes to a cloud. An HTTP client with
@@ -75,5 +77,5 @@ func httpFor(p Credential) (*http.Client, error) {
 // directHTTP is the carrier-less client: visor's own transport, bounded, with no
 // credential attached — the SDK adds that from the token it was handed.
 func directHTTP() *http.Client {
-	return &http.Client{Timeout: providerTimeout}
+	return fabric.HTTPClient(providerTimeout)
 }

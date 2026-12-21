@@ -15,24 +15,19 @@
 package service
 
 import (
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"net"
 	"strings"
 	"sync"
 
-	"github.com/go-openapi/runtime"
-	"github.com/go-openapi/strfmt"
-	"github.com/hanzozt/edge-api/rest_util"
-	apis "github.com/hanzozt/sdk-golang/edge-apis"
 	"github.com/hanzozt/sdk-golang/zt"
 	"golang.org/x/oauth2"
+	"hanzo.ai/fabric"
 )
 
 // DefaultZTController is the controller a deployment that says nothing uses.
 // It is a NAME, not a credential: the identity comes from IAM at request time.
-const DefaultZTController = "https://zt-api.hanzo.ai"
+const DefaultZTController = fabric.DefaultControllerURL
 
 // ZTDialer is the one seam the computer tunnel needs from the Zero Trust
 // fabric: dial a named service and hand back a plain connection. hanzod is
@@ -87,7 +82,29 @@ func (d *lazyZT) Dial(service string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	conn, err := ctx.Dial(service)
+	if err == nil || !fabric.IsInvalidSessionErr(err) {
+		return conn, err
+	}
+	d.reset(ctx)
+	ctx, err = d.context()
+	if err != nil {
+		return nil, err
+	}
 	return ctx.Dial(service)
+}
+
+func (d *lazyZT) reset(failed zt.Context) {
+	d.mu.Lock()
+	var stale zt.Context
+	if d.ctx == failed {
+		stale = d.ctx
+		d.ctx = nil
+	}
+	d.mu.Unlock()
+	if stale != nil {
+		stale.Close()
+	}
 }
 
 func (d *lazyZT) context() (zt.Context, error) {
@@ -96,71 +113,22 @@ func (d *lazyZT) context() (zt.Context, error) {
 	if d.ctx != nil {
 		return d.ctx, nil
 	}
-	ctx, err := openZT(d.base, d.src)
+	if d.base == "" {
+		return nil, fmt.Errorf("ZT controller is not configured")
+	}
+	if d.src == nil {
+		return nil, fmt.Errorf("dialing a .zt service requires an IAM identity")
+	}
+	ctx, err := fabric.Open(d.base, d.src, nil)
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Authenticate(); err != nil {
+		ctx.Close()
+		return nil, fmt.Errorf("authenticate with fabric controller: %w", err)
+	}
 	d.ctx = ctx
 	return ctx, nil
-}
-
-// openZT signs in to the controller by ext-jwt with a token read from src at
-// every login. The system pool verifies the controller; the CAs it publishes
-// at /.well-known/est/cacerts are added to verify the edge routers a dial
-// crosses. Trust is two roots, never "insecure skip verify".
-func openZT(base string, src oauth2.TokenSource) (zt.Context, error) {
-	if base == "" {
-		return nil, fmt.Errorf("ZT controller is not configured")
-	}
-	if src == nil {
-		return nil, fmt.Errorf("dialing a .zt service requires an IAM identity")
-	}
-	roots, err := x509.SystemCertPool()
-	if err != nil {
-		return nil, fmt.Errorf("read the system roots: %w", err)
-	}
-	cas, err := rest_util.GetControllerWellKnownCasWithTlsConfig(base, &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12})
-	if err != nil {
-		return nil, fmt.Errorf("read the fabric CAs from %s: %w", base, err)
-	}
-	pool := roots.Clone()
-	for _, ca := range cas {
-		pool.AddCert(ca)
-	}
-	cred := &ztBearer{src: src}
-	cred.CaPool = pool
-	ctx, err := zt.NewContext(&zt.Config{ZtAPI: base + "/edge/client/v1", Credentials: cred})
-	if err != nil {
-		return nil, fmt.Errorf("open the fabric context: %w", err)
-	}
-	ctrl := ctx.(*zt.ContextImpl).CtrlClt
-	// POST /authenticate?method=ext-jwt is the one way in, so the SDK never
-	// takes the OIDC flow it would pick when the controller offers one.
-	ctrl.SetUseOidc(false)
-	// Building the context started a background read of the controller's
-	// version; every login rewrites the TLS config that read dials with.
-	// Waiting here orders the two.
-	ctrl.API.ControllerSupportsOidc()
-	return ctx, nil
-}
-
-// ztBearer is the ext-jwt credential whose token comes from IAM on every
-// login, never fixed when the context opened — a long-lived tunnel must not
-// present a stale token after the first hour.
-type ztBearer struct {
-	apis.JwtCredentials
-	src oauth2.TokenSource
-}
-
-func (b *ztBearer) AuthenticateRequest(r runtime.ClientRequest, reg strfmt.Registry) error {
-	t, err := b.src.Token()
-	if err != nil {
-		return fmt.Errorf("mint the IAM token: %w", err)
-	}
-	if err := b.BaseCredentials.AuthenticateRequest(r, reg); err != nil {
-		return err
-	}
-	return r.SetHeaderParam("Authorization", "Bearer "+t.AccessToken)
 }
 
 // iamTokenSource adapts visor's ONE IAM identity to the oauth2.TokenSource the

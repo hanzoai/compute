@@ -45,6 +45,7 @@ import (
 
 	"github.com/hanzoai/compute/conf"
 	"github.com/hanzoai/compute/logs"
+	"hanzo.ai/fabric"
 )
 
 // defaultCommerceURL is cloud in-cluster: the commerce API is served there, at
@@ -56,7 +57,7 @@ const defaultCommerceURL = "http://cloud.hanzo.svc:8000"
 const commerceTimeout = 5 * time.Second
 
 // commerceHTTP is the bounded client every commerce call rides.
-var commerceHTTP = &http.Client{Timeout: commerceTimeout}
+var commerceHTTP = fabric.HTTPClient(commerceTimeout)
 
 // ErrInsufficientBalance is the org's prepaid balance not covering the charge.
 var ErrInsufficientBalance = errors.New("insufficient balance")

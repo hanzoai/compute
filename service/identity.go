@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hanzo.ai/fabric"
 )
 
 // Identity mints the access tokens visor presents to other Hanzo services:
@@ -56,7 +58,7 @@ type Identity struct {
 // default.
 func NewIdentity(endpoint, id, secret, audience string, client *http.Client) *Identity {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = fabric.HTTPClient(30 * time.Second)
 	}
 	return &Identity{endpoint: endpoint, id: id, secret: secret, audience: audience, client: client}
 }
